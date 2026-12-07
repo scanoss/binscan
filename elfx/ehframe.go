@@ -24,7 +24,7 @@ func ehFrame(f *elf.File) (map[uint64]uint64, error) {
 	out := map[uint64]uint64{}
 	enc := map[int]byte{} // CIE offset -> FDE pointer encoding
 	for off := 0; off+8 <= len(b); {
-		length := int(binary.LittleEndian.Uint32(b[off:]))
+		length := binary.LittleEndian.Uint32(b[off:])
 		if length == 0 {
 			break
 		}
@@ -32,10 +32,10 @@ func ehFrame(f *elf.File) (map[uint64]uint64, error) {
 			return nil, fmt.Errorf("elfx: 64-bit .eh_frame not supported")
 		}
 		body := off + 4
-		next := body + length
-		if next > len(b) {
+		if uint64(length) > uint64(len(b)-body) {
 			break
 		}
+		next := body + int(length)
 		id := binary.LittleEndian.Uint32(b[body:])
 		if id == 0 { // CIE
 			enc[off] = cieEncoding(b[body+4 : next])
