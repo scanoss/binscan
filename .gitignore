@@ -1,0 +1,6 @@
+/binscan
+*.test
+*.out
+*.prof
+.idea/
+.vscode/
