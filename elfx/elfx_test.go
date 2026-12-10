@@ -2,6 +2,7 @@ package elfx
 
 import (
 	"debug/elf"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,6 +34,23 @@ func TestStrippedStringsAndRanges(t *testing.T) {
 	}
 	if l := Linkage(f); len(l.Needed) == 0 || l.Needed[0] != "libc.so.6" {
 		t.Errorf("Needed = %v", l.Needed)
+	}
+}
+
+func TestStringsSkipSymbolNames(t *testing.T) {
+	f, err := elf.Open(tiny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got := Strings(f, 8)
+	for _, name := range []string{"__libc_start_main", "__printf_chk", "libc.so.6", "GLIBC_2.34"} {
+		if slices.Contains(got, name) {
+			t.Errorf("dynamic symbol or library name %q returned as a string", name)
+		}
+	}
+	if !slices.Contains(got, "/lib64/ld-linux-x86-64.so.2") {
+		t.Errorf("Strings = %q, want the .interp path from a PROGBITS section", got)
 	}
 }
 

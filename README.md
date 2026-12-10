@@ -45,6 +45,12 @@ For example, `Fingerprint` signs a call or jump through a GOT slot, which
 `-fno-plt` builds emit, as the direct call of a PLT build, the same as `Sign`
 already did for objects, and this stays `codesig-1`.
 
+The same holds for the strings a client reads from a binary (`elfx.Strings`,
+`binfile.Strings`): workers store literals extracted from source, so a change
+to which sections of a binary are read keeps `binsig-1`. `elfx.Strings` reads
+only `SHT_PROGBITS` sections; the dynamic string table holds symbol names,
+not literals, and they matched the source literals of unrelated components.
+
 ## Command line
 
 ```

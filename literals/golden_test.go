@@ -74,15 +74,7 @@ func TestBinaryGolden(t *testing.T) {
 	}
 	defer f.Close()
 	wantStrings := []string{
-		"8136534e86f94986",
-		"6b32b45464f4bbc8",
-		"312392beab8b3b29",
-		"a3726c98425f00ef",
-		"ce96a68c538b46f3",
-		"064d9b6c17affd15",
-		"dfc9a67c788cd0b0",
-		"1b1b345373487199",
-		"1b3e65454d4465ee",
+		"8136534e86f94986", // /lib64/ld-linux-x86-64.so.2 (.interp); .dynstr names are not literals
 	}
 	var got []string
 	for _, s := range elfx.Strings(f, MinLen) {

@@ -51,10 +51,14 @@ func Language(f *elf.File, isGo bool, needed []string) string {
 
 // Strings returns printable ASCII runs of at least min bytes from the file's
 // loadable read-only data and data sections (where string literals live).
+// Only SHT_PROGBITS sections count: the dynamic string table holds the names
+// of the symbols a file exports and imports, which source literals of
+// unrelated components match (a configure check or an error message naming
+// X509_sign), and the hash, version and relocation tables hold no literals.
 func Strings(f *elf.File, min int) []string {
 	var out []string
 	for _, sec := range f.Sections {
-		if sec.Type == elf.SHT_NOBITS || sec.Flags&elf.SHF_ALLOC == 0 || sec.Flags&elf.SHF_EXECINSTR != 0 {
+		if sec.Type != elf.SHT_PROGBITS || sec.Flags&elf.SHF_ALLOC == 0 || sec.Flags&elf.SHF_EXECINSTR != 0 {
 			continue
 		}
 		data, err := sec.Data()
