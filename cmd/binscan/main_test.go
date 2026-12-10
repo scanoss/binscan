@@ -33,8 +33,8 @@ func TestCodesigOneHashPerLine(t *testing.T) {
 }
 
 func TestStringsAndVersion(t *testing.T) {
-	if got := lines(t, "strings", "../../codesig/testdata/tiny"); len(got) != 9 {
-		t.Errorf("strings gave %d hashes, want 9", len(got))
+	if got := lines(t, "strings", "../../codesig/testdata/tiny"); len(got) != 1 {
+		t.Errorf("strings gave %d hashes, want 1 (the .interp path)", len(got))
 	}
 	if got := lines(t, "version"); got[0] != "codesig-1" || got[1] != "binsig-1" {
 		t.Errorf("version = %v", got)
