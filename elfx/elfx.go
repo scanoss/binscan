@@ -66,6 +66,11 @@ func Strings(f *elf.File, min int) []string {
 	return out
 }
 
+// Runs returns the printable ASCII runs of at least min bytes of data, the
+// rule Strings applies to each section. Other binary formats reuse it so their
+// strings hash like an ELF's.
+func Runs(data []byte, min int) []string { return appendRuns(nil, data, min) }
+
 func appendRuns(out []string, data []byte, min int) []string {
 	start := -1
 	for i, b := range data {

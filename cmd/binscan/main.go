@@ -6,11 +6,13 @@ package main
 import (
 	"bytes"
 	"debug/elf"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/scanoss/binscan/binfile"
 	"github.com/scanoss/binscan/codesig"
 	"github.com/scanoss/binscan/elfx"
 	"github.com/scanoss/binscan/literals"
@@ -19,7 +21,7 @@ import (
 const usage = `usage:
   binscan codesig sign [-v] <file.a|file.o>     function hashes of a static library or object
   binscan codesig fingerprint [-v] <executable> function hashes of a linked ELF, stripped or not
-  binscan strings [-tables] <elf>               hashes of the strings (and, with -tables, constant-table windows)
+  binscan strings [-tables] <elf|pe|macho>      hashes of the strings (and, with -tables, constant-table windows)
   binscan version                               versions of the hashing rules
 
 Hashes are 16 hex digits. With -v, codesig also prints the shape hash,
@@ -92,7 +94,24 @@ func cmdStrings(args []string, out io.Writer) error {
 	if fs.NArg() != 1 {
 		return fmt.Errorf("strings needs one file")
 	}
-	f, err := elf.Open(fs.Arg(0))
+	raw, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if _, secs, err := binfile.Sections(raw); err == nil {
+		for _, s := range binfile.Strings(secs) {
+			fmt.Fprintf(out, "%016x\n", literals.Hash(s))
+		}
+		if *tables {
+			for _, k := range binfile.TableKeys(secs) {
+				fmt.Fprintf(out, "%016x\n", k)
+			}
+		}
+		return nil
+	} else if !errors.Is(err, binfile.ErrUnsupported) {
+		return err
+	}
+	f, err := elf.NewFile(bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
