@@ -10,8 +10,9 @@ import (
 // Version names the normalization and hashing rules of this package. A worker
 // that signs a library and a client that fingerprints a binary must run the
 // same version to produce comparable hashes. Any change to function
-// boundaries, instruction normalization or hashing must bump it; the golden
-// tests fail until the pinned hashes and this constant are updated together.
+// boundaries, instruction normalization or hashing that alters Sign output must
+// bump it. A change that alters only Fingerprint output, so that linked code
+// hashes like the objects Sign already stored, keeps it (see the README).
 const Version = "codesig-1"
 
 // Sign signs the functions of a static library (an ar archive) or of one

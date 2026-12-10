@@ -7,7 +7,8 @@ import (
 )
 
 // Golden hashes. They were first produced by the proof-of-concept this module
-// grew from, so a change here means the hashing rules changed: bump Version.
+// grew from, so a change to a Sign golden means the hashing rules changed: bump
+// Version. A Fingerprint-only change keeps it (see the README).
 // testdata/tiny.c says how the inputs were built.
 type golden struct {
 	exact, shape uint64
@@ -98,6 +99,36 @@ func TestFingerprintStrippedGolden(t *testing.T) {
 		if !ok || g.Shape != w.shape || g.Insns != w.insns {
 			t.Errorf("%s: %016x not fingerprinted as pinned", w.name, w.exact)
 		}
+	}
+}
+
+// A library built with -fno-plt calls other modules through the GOT; built
+// with a PLT, through f@plt. Both fingerprint as its object signs.
+// testdata/got.c says how the inputs were built.
+func TestFingerprintNoPLTGolden(t *testing.T) {
+	b, err := os.ReadFile("testdata/got.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := Sign(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []golden{
+		{0x986036a401b1c75b, 0x96cc4c33fa08e5ed, 49, "got_join"},
+		{0x50949ad1b3043ff8, 0xfc488d0f549f4296, 26, "got_tail"},
+	}
+	check(t, obj, want, true)
+	for _, name := range []string{"testdata/got-plt.so", "testdata/got-noplt.so"} {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fns, err := Fingerprint(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(name, func(t *testing.T) { check(t, fns, want, false) })
 	}
 }
 
