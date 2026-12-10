@@ -30,13 +30,19 @@ Hashes are stable across releases of this module for a given rules version:
 - `codesig.Version` is `codesig-1`
 - `literals.Version` is `binsig-1`
 
-Golden tests pin the hashes of small inputs. Any change to normalization or
-hashing fails them and must come with a new version string.
+Golden tests pin the hashes of small inputs. The version names what workers
+store: the output of `Sign` for `codesig` and of the extractors for
+`literals`. A change that can alter a stored hash for an input that hashed
+before must come with a new version string, because the stored data has to be
+mined again.
 
-`Fingerprint` signs a call or jump through a GOT slot, which `-fno-plt` builds
-emit, as the direct call of a PLT build, the same as `Sign` already did for
-objects. This stays `codesig-1`: `Sign`, and so mined data, is unchanged, and
-linked code that calls through the PLT hashes as before.
+A change that alters only what `Fingerprint` returns, so that a linked binary
+hashes like the objects `Sign` already stored, keeps the version: stored data
+stays valid and no re-mining is needed. Such a change updates the goldens in
+the same pull request, which names the inputs whose `Fingerprint` hashes change.
+For example, `Fingerprint` signs a call or jump through a GOT slot, which
+`-fno-plt` builds emit, as the direct call of a PLT build, the same as `Sign`
+already did for objects, and this stays `codesig-1`.
 
 ## Command line
 

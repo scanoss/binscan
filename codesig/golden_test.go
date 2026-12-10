@@ -7,7 +7,8 @@ import (
 )
 
 // Golden hashes. They were first produced by the proof-of-concept this module
-// grew from, so a change here means the hashing rules changed: bump Version.
+// grew from, so a change to a Sign golden means the hashing rules changed: bump
+// Version. A Fingerprint-only change keeps it (see the README).
 // testdata/tiny.c says how the inputs were built.
 type golden struct {
 	exact, shape uint64
