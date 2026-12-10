@@ -15,6 +15,7 @@ and the client that scans a binary produce the same hashes.
 |---|---|
 | `codesig` | Signs x86-64 functions: `Sign` for static libraries and objects, `Fingerprint` for linked, even stripped, executables |
 | `literals` | Extracts and hashes string literals and constant tables (`binsig-1`) |
+| `binfile` | Data sections of Windows PE and macOS Mach-O (fat too) files, so their strings and tables hash like an ELF's |
 | `elfx` | ELF linkage, strings, function ranges from `.eh_frame`, Rust crate paths |
 | `gobin` | Go build info and function table |
 | `jvm` | JVM class and jar reader (calls, identity from Maven metadata) |
@@ -38,7 +39,7 @@ hashing fails them and must come with a new version string.
 ```
 binscan codesig sign <file.a|file.o>       # one function hash per line
 binscan codesig fingerprint <executable>   # one function hash per line
-binscan strings [-tables] <elf>            # one string hash per line
+binscan strings [-tables] <elf|pe|macho>  # one string hash per line
 binscan version
 ```
 
@@ -47,7 +48,7 @@ count and names.
 
 ## Scope
 
-Supported: x86-64 Linux ELF for code signatures. Out of scope here: indexes,
+Supported: x86-64 Linux ELF for code signatures; ELF, Windows PE and macOS Mach-O (thin or fat) for string and table hashes. Out of scope here: indexes,
 matching, scoring and any mined data.
 
 ## Development

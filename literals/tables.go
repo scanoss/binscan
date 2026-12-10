@@ -217,11 +217,21 @@ func BinaryTableKeys(f *elf.File) []uint64 {
 		if err != nil {
 			continue
 		}
-		start := int((4 - s.Addr%4) % 4)
-		for o := start; o+tableWindow <= len(b); o += 4 {
-			if w := b[o : o+tableWindow]; distinct(w) >= minDistinct {
-				out = append(out, TableHash(w))
-			}
+		out = append(out, SectionTableKeys(s.Addr, b)...)
+	}
+	return out
+}
+
+// SectionTableKeys hashes every 4-byte aligned window of one data section b
+// loaded at address addr. BinaryTableKeys applies it to each ELF section; the
+// binfile package applies it to the data sections of PE and Mach-O files, so
+// all formats hash a window the same way.
+func SectionTableKeys(addr uint64, b []byte) []uint64 {
+	var out []uint64
+	start := int((4 - addr%4) % 4)
+	for o := start; o+tableWindow <= len(b); o += 4 {
+		if w := b[o : o+tableWindow]; distinct(w) >= minDistinct {
+			out = append(out, TableHash(w))
 		}
 	}
 	return out
