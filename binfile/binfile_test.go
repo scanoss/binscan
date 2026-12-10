@@ -3,6 +3,7 @@ package binfile
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -275,5 +276,30 @@ func TestCrossCompiled(t *testing.T) {
 				t.Error("no table keys")
 			}
 		})
+	}
+}
+
+type countingReaderAt struct {
+	r io.ReaderAt
+	n int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.n += int64(n)
+	return n, err
+}
+
+// Open reads the headers and data sections only, not the whole file.
+func TestOpenDoesNotReadTheWholeFile(t *testing.T) {
+	for name, raw := range map[string][]byte{"pe": testPE(), "macho": testMachO(), "fat": testFat()} {
+		big := append(slices.Clone(raw), make([]byte, 4<<20)...) // unreferenced tail
+		c := &countingReaderAt{r: bytes.NewReader(big)}
+		if _, secs, err := Open(c); err != nil || len(secs) == 0 {
+			t.Fatalf("%s: err %v sections %d", name, err, len(secs))
+		}
+		if c.n > int64(len(raw))*2 {
+			t.Errorf("%s: read %d bytes of a %d byte file", name, c.n, len(big))
+		}
 	}
 }

@@ -94,11 +94,12 @@ func cmdStrings(args []string, out io.Writer) error {
 	if fs.NArg() != 1 {
 		return fmt.Errorf("strings needs one file")
 	}
-	raw, err := os.ReadFile(fs.Arg(0))
+	in, err := os.Open(fs.Arg(0))
 	if err != nil {
 		return err
 	}
-	if _, secs, err := binfile.Sections(raw); err == nil {
+	defer in.Close()
+	if _, secs, err := binfile.Open(in); err == nil {
 		for _, s := range binfile.Strings(secs) {
 			fmt.Fprintf(out, "%016x\n", literals.Hash(s))
 		}
@@ -111,7 +112,7 @@ func cmdStrings(args []string, out io.Writer) error {
 	} else if !errors.Is(err, binfile.ErrUnsupported) {
 		return err
 	}
-	f, err := elf.NewFile(bytes.NewReader(raw))
+	f, err := elf.NewFile(in)
 	if err != nil {
 		return err
 	}

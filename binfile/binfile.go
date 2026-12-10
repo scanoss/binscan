@@ -14,6 +14,7 @@ import (
 	"debug/pe"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/scanoss/binscan/elfx"
 	"github.com/scanoss/binscan/literals"
@@ -41,24 +42,31 @@ type Section struct {
 // slice of a fat Mach-O file, and the format. The error is ErrUnsupported
 // when data is not one of these, otherwise the parse error.
 func Sections(data []byte) (Kind, []Section, error) {
+	return Open(bytes.NewReader(data))
+}
+
+// Open is Sections over a ReaderAt (an *os.File, say), which reads only the
+// headers and the data sections, not the whole file.
+func Open(r io.ReaderAt) (Kind, []Section, error) {
+	var m [4]byte
+	if n, _ := r.ReadAt(m[:], 0); n < 2 {
+		return "", nil, ErrUnsupported
+	}
 	switch {
-	case bytes.HasPrefix(data, []byte("MZ")):
-		f, err := pe.NewFile(bytes.NewReader(data))
+	case m[0] == 'M' && m[1] == 'Z':
+		f, err := pe.NewFile(r)
 		if err != nil {
 			return "", nil, fmt.Errorf("binfile: %w", err)
 		}
-		defer func() { _ = f.Close() }()
 		return PE, peSections(f), nil
-	case len(data) >= 4 && isMachOMagic(data[:4]):
-		if f, err := macho.NewFile(bytes.NewReader(data)); err == nil {
-			defer func() { _ = f.Close() }()
+	case isMachOMagic(m[:]):
+		if f, err := macho.NewFile(r); err == nil {
 			return MachO, machoSections(f), nil
 		}
-		ff, err := macho.NewFatFile(bytes.NewReader(data))
+		ff, err := macho.NewFatFile(r)
 		if err != nil {
 			return "", nil, fmt.Errorf("binfile: %w", err)
 		}
-		defer func() { _ = ff.Close() }()
 		var out []Section
 		for _, a := range ff.Arches {
 			out = append(out, machoSections(a.File)...)
