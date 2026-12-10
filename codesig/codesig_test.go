@@ -7,7 +7,7 @@ func signed(t *testing.T, code []byte, relocs []span) Func {
 	old := MinInsns
 	MinInsns = 1
 	defer func() { MinInsns = old }()
-	fn, ok := sign(code, relocs)
+	fn, ok := sign(code, relocs, nil)
 	if !ok {
 		t.Fatal("not signed")
 	}
@@ -74,8 +74,43 @@ func TestRelocMasksOnlyItsField(t *testing.T) {
 	}
 }
 
+// -fno-plt calls another module through its GOT slot, call *f@GOTPCREL(%rip),
+// where a PLT build calls f@plt: linked code signs both alike when the operand
+// is a GOT slot, and keeps a call through any other pointer (a static function
+// pointer) as it was.
+func TestGOTCallSignsAsPLTCall(t *testing.T) {
+	const base, slot = 0x1000, 0x3fb0
+	disp := func(op byte) []byte { // op *slot(%rip), at base+len(prologue), 6 bytes long
+		d := uint32(slot - (base + len(prologue) + 6))
+		return []byte{0xff, op, byte(d), byte(d >> 8), byte(d >> 16), byte(d >> 24)}
+	}
+	got := map[uint64]bool{slot: true}
+	linkedSign := func(code []byte, got map[uint64]bool) Func {
+		t.Helper()
+		old := MinInsns
+		MinInsns = 1
+		defer func() { MinInsns = old }()
+		fn, ok := sign(code, nil, &linked{addr: base, got: got})
+		if !ok {
+			t.Fatal("not signed")
+		}
+		return fn
+	}
+	plt := signed(t, cat(prologue, call(0x11), movEax1, ret), nil)
+	if linkedSign(cat(prologue, disp(0x15), movEax1, ret), got).Exact != plt.Exact {
+		t.Error("call *slot(%rip) through the GOT signs unlike call f@plt")
+	}
+	jmpPLT := signed(t, cat(prologue, []byte{0xe9, 0x11, 0x10, 0, 0}, movEax1), nil)
+	if linkedSign(cat(prologue, disp(0x25), movEax1), got).Exact != jmpPLT.Exact {
+		t.Error("jmp *slot(%rip) through the GOT signs unlike jmp f@plt")
+	}
+	if linkedSign(cat(prologue, disp(0x15), movEax1, ret), nil).Exact == plt.Exact {
+		t.Error("a call through a pointer that is not a GOT slot signs as a direct call")
+	}
+}
+
 func TestShortFunctionsSkipped(t *testing.T) {
-	if _, ok := sign(cat(prologue, ret), nil); ok {
+	if _, ok := sign(cat(prologue, ret), nil, nil); ok {
 		t.Error("a 3-instruction function was signed")
 	}
 }

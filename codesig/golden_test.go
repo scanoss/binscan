@@ -101,6 +101,36 @@ func TestFingerprintStrippedGolden(t *testing.T) {
 	}
 }
 
+// A library built with -fno-plt calls other modules through the GOT; built
+// with a PLT, through f@plt. Both fingerprint as its object signs.
+// testdata/got.c says how the inputs were built.
+func TestFingerprintNoPLTGolden(t *testing.T) {
+	b, err := os.ReadFile("testdata/got.o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := Sign(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []golden{
+		{0x986036a401b1c75b, 0x96cc4c33fa08e5ed, 49, "got_join"},
+		{0x50949ad1b3043ff8, 0xfc488d0f549f4296, 26, "got_tail"},
+	}
+	check(t, obj, want, true)
+	for _, name := range []string{"testdata/got-plt.so", "testdata/got-noplt.so"} {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fns, err := Fingerprint(bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(name, func(t *testing.T) { check(t, fns, want, false) })
+	}
+}
+
 // A hand-assembled function pins the normalization alone, with no toolchain
 // output in the way: ENDBR64, padding, call and RIP displacements are masked.
 func TestNormalizationGolden(t *testing.T) {

@@ -33,6 +33,11 @@ Hashes are stable across releases of this module for a given rules version:
 Golden tests pin the hashes of small inputs. Any change to normalization or
 hashing fails them and must come with a new version string.
 
+`Fingerprint` signs a call or jump through a GOT slot, which `-fno-plt` builds
+emit, as the direct call of a PLT build, the same as `Sign` already did for
+objects. This stays `codesig-1`: `Sign`, and so mined data, is unchanged, and
+linked code that calls through the PLT hashes as before.
+
 ## Command line
 
 ```

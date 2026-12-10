@@ -5,9 +5,11 @@
 // the linker fills in (branch and call targets, RIP-relative displacements,
 // relocated immediates, address-sized constants) is masked, and the forms the
 // linker rewrites when it relaxes a GOT access (mov from the GOT, lea, mov of
-// an absolute address) all become one "load address" token. Two hashes are
-// kept: Exact (opcodes, operand kinds and registers) and Shape (opcodes and
-// operand kinds only, which survives a different register allocation).
+// an absolute address) all become one "load address" token. A call or jump
+// through a GOT slot (call *f@GOTPCREL(%rip), what -fno-plt builds emit) signs
+// as the direct call a PLT build makes. Two hashes are kept: Exact (opcodes,
+// operand kinds and registers) and Shape (opcodes and operand kinds only,
+// which survives a different register allocation).
 package codesig
 
 import (
@@ -59,6 +61,7 @@ func Exec(f *elf.File) ([]Func, error) {
 	if err != nil {
 		return nil, err
 	}
+	got := gotSlots(f)
 	var out []Func
 	for _, s := range f.Sections {
 		if s.Type != elf.SHT_PROGBITS || s.Flags&elf.SHF_EXECINSTR == 0 {
@@ -68,12 +71,16 @@ func Exec(f *elf.File) ([]Func, error) {
 		if err != nil {
 			return nil, err
 		}
+		slots := got
+		if strings.HasPrefix(s.Name, ".plt") {
+			slots = nil // the linker's stubs: no library code in them, keep their hashes
+		}
 		for start, end := range ranges {
 			if start < s.Addr || end > s.Addr+uint64(len(b)) || end <= start {
 				continue
 			}
 			code := b[start-s.Addr : end-s.Addr]
-			if fn, ok := sign(code, nil); ok {
+			if fn, ok := sign(code, nil, &linked{addr: start, got: slots}); ok {
 				fn.Addr = start
 				out = append(out, fn)
 			}
@@ -134,7 +141,7 @@ func Object(f *elf.File) ([]Func, error) {
 				rs = append(rs, span{r.off - int(sym.Value), r.n, r.got})
 			}
 		}
-		if fn, ok := sign(b[sym.Value:sym.Value+sym.Size], rs); ok {
+		if fn, ok := sign(b[sym.Value:sym.Value+sym.Size], rs, nil); ok {
 			fn.Name, fn.Addr = sym.Name, sym.Value
 			out = append(out, fn)
 		}
@@ -170,9 +177,55 @@ func Archive(b []byte) ([]Func, error) {
 	return out, nil
 }
 
+// gotSlots returns the addresses of the GOT slots the dynamic linker fills
+// with a symbol's address (R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT). A section
+// that cannot be read adds none: its GOT calls then sign as before.
+func gotSlots(f *elf.File) map[uint64]bool {
+	slots := map[uint64]bool{}
+	for _, s := range f.Sections {
+		if s.Type != elf.SHT_RELA {
+			continue
+		}
+		b, err := s.Data()
+		if err != nil {
+			continue
+		}
+		for o := 0; o+24 <= len(b); o += 24 {
+			switch elf.R_X86_64(binary.LittleEndian.Uint64(b[o+8:]) & 0xffffffff) {
+			case elf.R_X86_64_GLOB_DAT, elf.R_X86_64_JMP_SLOT:
+				slots[binary.LittleEndian.Uint64(b[o:])] = true
+			}
+		}
+	}
+	return slots
+}
+
+// linked locates a function of linked code: its address, and the GOT slots
+// of the file it comes from.
+type linked struct {
+	addr uint64
+	got  map[uint64]bool
+}
+
+// gotCall reports a call or jump through a GOT slot, call *f@GOTPCREL(%rip):
+// what -fno-plt emits for a call to another module, where a PLT build calls
+// f@plt. In an object the GOTPCRELX relocation names the slot; in linked code
+// the slot is found from the dynamic relocations.
+func (l *linked) gotCall(in x86asm.Inst, p int) bool {
+	if l == nil || (in.Op != x86asm.CALL && in.Op != x86asm.JMP) {
+		return false
+	}
+	m, ok := in.Args[0].(x86asm.Mem)
+	if !ok || m.Base != x86asm.RIP || m.Index != 0 {
+		return false
+	}
+	return l.got[l.addr+uint64(p+in.Len)+uint64(m.Disp)]
+}
+
 // sign normalises and hashes one function's code; relocs are the spans the
 // linker fills (nil for linked code, where address-sized values stand in).
-func sign(code []byte, relocs []span) (Func, bool) {
+// lk is set for linked code.
+func sign(code []byte, relocs []span, lk *linked) (Func, bool) {
 	ex, sh := fnv.New64a(), fnv.New64a()
 	n := 0
 	var toks []string
@@ -195,6 +248,9 @@ func sign(code []byte, relocs []span) (Func, bool) {
 				masked = true
 				got = got || r.got
 			}
+		}
+		if lk.gotCall(in, p) {
+			masked, got = true, true
 		}
 		e, s := token(in, masked, got)
 		if e == "" { // padding
