@@ -1,6 +1,6 @@
 // Package literals extracts and hashes what a binary and a component's source
 // have in common: printable string literals and constant tables. A client sends
-// hashes, not strings; the literal-to-component map is server-side data.
+// hashes and optional version tokens; the literal-to-component map is server-side data.
 //
 // The output is versioned: Version names the extraction and hashing rules, and
 // any change to them must bump it (the golden tests fail otherwise).
