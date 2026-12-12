@@ -98,6 +98,34 @@ func TestCraftedCOFFDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestIsMachOLocalLabel(t *testing.T) {
+	for _, local := range []string{"", "LBB0_1", "Ltmp0", "ltmp0", "ltmp12", "l_.str"} {
+		if !isMachOLocalLabel(local) {
+			t.Errorf("isMachOLocalLabel(%q) = false, want true", local)
+		}
+	}
+	for _, fn := range []string{"_mix_block", "_lib_helper", "main", "log_err"} {
+		if isMachOLocalLabel(fn) {
+			t.Errorf("isMachOLocalLabel(%q) = true, want false", fn)
+		}
+	}
+}
+
+func TestTrimMachOZeroPad(t *testing.T) {
+	// `call rel32` (e8 10 00 00 00) followed by 8 zero bytes of ld64 alignment
+	// padding must preserve the 5-byte call instruction and strip only the 8 pad bytes.
+	callWithPad := []byte{0x55, 0x48, 0x89, 0xe5, 0xe8, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	got := trimMachOZeroPad(callWithPad)
+	if len(got) != 9 {
+		t.Fatalf("trimMachOZeroPad(call+8 zero pad) len = %d, want 9 (%x)", len(got), got)
+	}
+	// `ret` (c3) followed by 8 zero bytes -> trims all 8 zero bytes.
+	retWithPad := []byte{0x55, 0x5d, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	if got := trimMachOZeroPad(retWithPad); len(got) != 3 {
+		t.Fatalf("trimMachOZeroPad(ret+8 zero pad) len = %d, want 3", len(got))
+	}
+}
+
 // TestFingerprintPEAndMachO verifies that Fingerprint signs functions from
 // real Go-compiled Windows PE (x86-64 .pdata) and macOS Mach-O (amd64 & arm64).
 func TestFingerprintPEAndMachO(t *testing.T) {

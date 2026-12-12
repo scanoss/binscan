@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"golang.org/x/arch/x86/x86asm"
 )
 
 const lcFunctionStarts = 0x26
@@ -80,7 +82,7 @@ func execMachO(f *macho.File, r io.ReaderAt) ([]Func, error) {
 		if f.Cpu == macho.CpuArm64 {
 			fn, ok = signARM64(code, nil)
 		} else {
-			fn, ok = sign(code, nil, &linked{addr: start})
+			fn, ok = sign(trimMachOZeroPad(code), nil, &linked{addr: start})
 		}
 		if ok {
 			fn.Addr = start
@@ -136,15 +138,28 @@ func machoFunctionStarts(f *macho.File, r io.ReaderAt, textBase uint64) ([]uint6
 	return nil, fmt.Errorf("codesig: no LC_FUNCTION_STARTS")
 }
 
+func machoTextSectionIndex(f *macho.File, textSec *macho.Section) uint8 {
+	for i, s := range f.Sections {
+		if s == textSec {
+			return uint8(i + 1)
+		}
+	}
+	return 0
+}
+
 func machoSymbolStarts(f *macho.File, textSec *macho.Section) []uint64 {
 	if f.Symtab == nil {
 		return nil
 	}
+	textSect := machoTextSectionIndex(f, textSec)
 	textEnd := textSec.Addr + textSec.Size
 	seen := map[uint64]bool{}
 	var starts []uint64
 	for _, sym := range f.Symtab.Syms {
-		if sym.Type&0x0e != 0x0e || sym.Value < textSec.Addr || sym.Value >= textEnd || seen[sym.Value] {
+		if sym.Type&0xe0 != 0 || sym.Type&0x0e != 0x0e || (textSect != 0 && sym.Sect != textSect) {
+			continue
+		}
+		if isMachOLocalLabel(sym.Name) || sym.Value < textSec.Addr || sym.Value >= textEnd || seen[sym.Value] {
 			continue
 		}
 		seen[sym.Value] = true
@@ -168,9 +183,9 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 	}
 	var relocs []span
 	for _, rel := range textSec.Relocs {
-		n := 4
-		if rel.Len == 3 { // 1<<3 == 8 bytes
-			n = 8
+		n := 1 << rel.Len
+		if n < 1 || n > 8 {
+			n = 4
 		}
 		relocs = append(relocs, span{off: int(rel.Addr), n: n})
 	}
@@ -178,15 +193,18 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 		name string
 		off  uint64
 	}
+	textSect := machoTextSectionIndex(f, textSec)
 	byOff := map[uint64]string{}
 	textEnd := textSec.Addr + uint64(len(textData))
 	for _, sym := range f.Symtab.Syms {
-		if sym.Type&0x0e != 0x0e || sym.Value < textSec.Addr || sym.Value >= textEnd {
+		if sym.Type&0xe0 != 0 || sym.Type&0x0e != 0x0e || (textSect != 0 && sym.Sect != textSect) {
+			continue
+		}
+		if isMachOLocalLabel(sym.Name) || sym.Value < textSec.Addr || sym.Value >= textEnd {
 			continue
 		}
 		off := sym.Value - textSec.Addr
-		prev, exists := byOff[off]
-		if !exists || (isMachOLocalLabel(prev) && !isMachOLocalLabel(sym.Name)) {
+		if _, exists := byOff[off]; !exists {
 			byOff[off] = sym.Name
 		}
 	}
@@ -212,7 +230,7 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 		if f.Cpu == macho.CpuArm64 {
 			fn, ok = signARM64(textData[s.off:end], rs)
 		} else {
-			fn, ok = sign(textData[s.off:end], rs, nil)
+			fn, ok = sign(trimMachOZeroPad(textData[s.off:end]), rs, nil)
 		}
 		if ok {
 			fn.Name, fn.Addr = s.name, s.off
@@ -222,6 +240,44 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 	return out, nil
 }
 
+// trimMachOZeroPad removes trailing zero-byte inter-function alignment padding
+// that ld64 inserts in x86-64 Mach-O __text sections (which x86asm would
+// otherwise decode as `add [rax], al`). Walking instructions avoids stripping
+// trailing zero bytes that belong to a real instruction (such as call/jmp rel32).
+func trimMachOZeroPad(code []byte) []byte {
+	for p := 0; p < len(code); {
+		if code[p] == 0 && allZeroBytes(code[p:]) {
+			return code[:p]
+		}
+		if len(code)-p >= 4 && code[p] == 0xf3 && code[p+1] == 0x0f && code[p+2] == 0x1e && code[p+3] == 0xfa {
+			p += 4
+			continue
+		}
+		in, err := x86asm.Decode(code[p:], 64)
+		if err != nil || in.Len == 0 {
+			p++
+			continue
+		}
+		p += in.Len
+	}
+	return code
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func isMachOLocalLabel(name string) bool {
-	return len(name) >= 4 && (name[:4] == "ltmp" || name[:4] == "Ltmp" || name[0] == 'L')
+	if name == "" {
+		return true
+	}
+	if name[0] == 'L' {
+		return true
+	}
+	return len(name) >= 2 && name[0] == 'l' && (name[1] == '_' || (len(name) >= 4 && name[:4] == "ltmp"))
 }
