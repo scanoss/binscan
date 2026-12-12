@@ -31,6 +31,7 @@ func TestARM64RelocInvariance(t *testing.T) {
 		addLinked  uint32 = 0x9108c000 // add x0, x0, #0x230
 		adrp2      uint32 = 0x90000002 // adrp x2, #0
 		adrp2Lnk   uint32 = 0x90000242 // adrp x2, #0x48000
+		cbz        uint32 = 0x34000040 // cbz w0, +8
 		ldr0       uint32 = 0xf9400041 // ldr x1, [x2, #0]
 		ldrLinked  uint32 = 0xf9404441 // ldr x1, [x2, #0x88]
 		bl0        uint32 = 0x94000000 // bl #0
@@ -43,18 +44,19 @@ func TestARM64RelocInvariance(t *testing.T) {
 		eor, addReg, eor, addReg, eor, addReg, eor, addReg,
 		eor, addReg, eor, addReg, eor, addReg,
 	}
-	objInsns := append([]uint32{adrp0, add0, adrp2, ldr0, bl0}, body...)
+	// Hoisted ADRP across CBZ must still mask the paired LDR in linked code.
+	objInsns := append([]uint32{adrp0, add0, adrp2, cbz, ldr0, bl0}, body...)
 	objInsns = append(objInsns, ret)
 
-	linkedInsns := append([]uint32{btiC, adrpLinked, addLinked, adrp2Lnk, ldrLinked, nop, blLinked}, body...)
+	linkedInsns := append([]uint32{btiC, adrpLinked, addLinked, adrp2Lnk, cbz, ldrLinked, nop, blLinked}, body...)
 	linkedInsns = append(linkedInsns, ret, nop)
 
 	relocs := []span{
 		{off: 0, n: 4},
 		{off: 4, n: 4},
 		{off: 8, n: 4},
-		{off: 12, n: 4},
 		{off: 16, n: 4},
+		{off: 20, n: 4},
 	}
 	fnObj, ok := signARM64(encodeARM64(objInsns...), relocs)
 	if !ok {
@@ -67,6 +69,19 @@ func TestARM64RelocInvariance(t *testing.T) {
 	if fnObj.Exact != fnLinked.Exact || fnObj.Shape != fnLinked.Shape || fnObj.Insns != fnLinked.Insns {
 		t.Fatalf("ARM64 mismatch: obj=(%016x,%016x,%d) linked=(%016x,%016x,%d)",
 			fnObj.Exact, fnObj.Shape, fnObj.Insns, fnLinked.Exact, fnLinked.Shape, fnLinked.Insns)
+	}
+}
+
+func TestCraftedCOFFDoesNotPanic(t *testing.T) {
+	// Crafted COFF with symOff > fileLen must return cleanly without uint64 underflow panic.
+	buf := make([]byte, 64)
+	binary.LittleEndian.PutUint16(buf[0:2], peMachineAMD64)
+	binary.LittleEndian.PutUint16(buf[2:4], 1)
+	binary.LittleEndian.PutUint32(buf[8:12], 0xFFFFFF00)
+	binary.LittleEndian.PutUint32(buf[12:16], 1)
+	fns, err := Sign(buf)
+	if err != nil || len(fns) != 0 {
+		t.Fatalf("crafted COFF: fns=%d err=%v, want 0 and nil", len(fns), err)
 	}
 }
 

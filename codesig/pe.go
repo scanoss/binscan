@@ -96,21 +96,24 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 }
 
 func peReadRVA(f *pe.File, rva, size uint32) ([]byte, error) {
+	rva64, size64 := uint64(rva), uint64(size)
 	for _, s := range f.Sections {
-		if rva >= s.VirtualAddress && rva < s.VirtualAddress+max(s.VirtualSize, s.Size) {
+		va := uint64(s.VirtualAddress)
+		span := max(uint64(s.VirtualSize), uint64(s.Size))
+		if rva64 >= va && rva64-va < span {
 			b, err := s.Data()
 			if err != nil {
 				return nil, err
 			}
-			off := int(rva - s.VirtualAddress)
-			if off >= len(b) {
+			off := rva64 - va
+			if off >= uint64(len(b)) {
 				return nil, fmt.Errorf("RVA 0x%x out of section %s", rva, s.Name)
 			}
-			end := off + int(size)
-			if end > len(b) {
-				end = len(b)
+			end := off + size64
+			if end < off || end > uint64(len(b)) {
+				end = uint64(len(b))
 			}
-			return b[off:end], nil
+			return b[int(off):int(end)], nil
 		}
 	}
 	return nil, fmt.Errorf("RVA 0x%x not in any PE section", rva)
@@ -156,7 +159,7 @@ func signCOFFObject(b []byte) ([]Func, error) {
 	symOff := uint64(binary.LittleEndian.Uint32(b[8:12]))
 	numSyms := uint64(binary.LittleEndian.Uint32(b[12:16]))
 	secTableEnd := uint64(20) + uint64(numSecs)*40
-	if numSecs == 0 || secTableEnd > fileLen || symOff == 0 || numSyms == 0 || numSyms > (fileLen-symOff)/18 {
+	if numSecs == 0 || secTableEnd > fileLen || symOff == 0 || symOff > fileLen || numSyms == 0 || numSyms > (fileLen-symOff)/18 {
 		return nil, nil
 	}
 	strOff := symOff + numSyms*18

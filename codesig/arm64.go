@@ -166,14 +166,10 @@ func tokenARM64(in arm64asm.Inst, masked bool, pageBase *[32]bool) (string, stri
 	case arm64asm.NOP, arm64asm.HINT:
 		return "", ""
 	}
-	// Reset page-base tracking on control flow boundaries.
-	switch in.Op {
-	case arm64asm.B, arm64asm.BL, arm64asm.BR, arm64asm.BLR, arm64asm.RET,
-		arm64asm.CBZ, arm64asm.CBNZ, arm64asm.TBZ, arm64asm.TBNZ:
-		*pageBase = [32]bool{}
-	}
 
 	// Detect ADRP page-base usage in ADD/LDR/STR before updating pageBase for destination.
+	// Page-base state is cleared only when a register is redefined, so hoisted ADRP
+	// instructions across branches or calls stay in sync with relocatable objects.
 	usesPageBase := false
 	if in.Op == arm64asm.ADD {
 		if rn, ok := arm64GPRegNum(in.Args[1]); ok && pageBase[rn] {
