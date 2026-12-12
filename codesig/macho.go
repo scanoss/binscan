@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"golang.org/x/arch/x86/x86asm"
 )
 
 const lcFunctionStarts = 0x26
@@ -80,7 +82,7 @@ func execMachO(f *macho.File, r io.ReaderAt) ([]Func, error) {
 		if f.Cpu == macho.CpuArm64 {
 			fn, ok = signARM64(code, nil)
 		} else {
-			fn, ok = sign(code, nil, &linked{addr: start})
+			fn, ok = sign(trimMachOZeroPad(code), nil, &linked{addr: start})
 		}
 		if ok {
 			fn.Addr = start
@@ -185,8 +187,7 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 		if n < 1 || n > 8 {
 			n = 4
 		}
-		got := f.Cpu == macho.CpuAmd64 && (rel.Type == 3 || rel.Type == 4) // X86_64_RELOC_GOT_LOAD / X86_64_RELOC_GOT
-		relocs = append(relocs, span{off: int(rel.Addr), n: n, got: got})
+		relocs = append(relocs, span{off: int(rel.Addr), n: n})
 	}
 	type symEntry struct {
 		name string
@@ -229,7 +230,7 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 		if f.Cpu == macho.CpuArm64 {
 			fn, ok = signARM64(textData[s.off:end], rs)
 		} else {
-			fn, ok = sign(textData[s.off:end], rs, nil)
+			fn, ok = sign(trimMachOZeroPad(textData[s.off:end]), rs, nil)
 		}
 		if ok {
 			fn.Name, fn.Addr = s.name, s.off
@@ -237,6 +238,38 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 		}
 	}
 	return out, nil
+}
+
+// trimMachOZeroPad removes trailing zero-byte inter-function alignment padding
+// that ld64 inserts in x86-64 Mach-O __text sections (which x86asm would
+// otherwise decode as `add [rax], al`). Walking instructions avoids stripping
+// trailing zero bytes that belong to a real instruction (such as call/jmp rel32).
+func trimMachOZeroPad(code []byte) []byte {
+	for p := 0; p < len(code); {
+		if code[p] == 0 && allZeroBytes(code[p:]) {
+			return code[:p]
+		}
+		if len(code)-p >= 4 && code[p] == 0xf3 && code[p+1] == 0x0f && code[p+2] == 0x1e && code[p+3] == 0xfa {
+			p += 4
+			continue
+		}
+		in, err := x86asm.Decode(code[p:], 64)
+		if err != nil || in.Len == 0 {
+			p++
+			continue
+		}
+		p += in.Len
+	}
+	return code
+}
+
+func allZeroBytes(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func isMachOLocalLabel(name string) bool {
