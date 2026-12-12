@@ -51,6 +51,15 @@ to which sections of a binary are read keeps `binsig-1`. `elfx.Strings` reads
 only `SHT_PROGBITS` sections; the dynamic string table holds symbol names,
 not literals, and they matched the source literals of unrelated components.
 
+`literals.VersionStrings` pairs a hash of the preceding literal with a
+**plaintext version hint**, not a stored hash or proof of a release. It accepts
+two or three numeric fields (up to nine digits each) and preserves patch
+letters such as `1.1.1w` and `1.0.2zh`. It skips longer dotted sequences such
+as IPv4 addresses and OIDs, and skips unsupported suffixes rather than
+reporting `2.4.1-beta` as `2.4.1`. Repeated hints for a prefix hash count
+once. If their versions disagree, the client omits the hint for that hash.
+Stored `binsig-1` hashes do not change.
+
 ## Command line
 
 ```

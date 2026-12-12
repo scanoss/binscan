@@ -7,40 +7,75 @@ import (
 
 // VersionString is a binary string made of a literal followed by a version
 // number, as a compiler concatenates "(GNU FriBidi) " VERSION. Hash is the
-// Hash of the literal before the number; Version is the number.
+// Hash of the literal before the number; Version is the unhashed token,
+// including any patch letters.
 type VersionString struct {
 	Hash    uint64
 	Version string
 }
 
-var versionRe = regexp.MustCompile(`[0-9]+\.[0-9]+(?:\.[0-9]+)*`)
+// Consume the whole candidate before checking it. Otherwise a rejected suffix
+// such as "-rc.2.1" can become a second version, or leave a plain release.
+var (
+	versionToken = regexp.MustCompile(`[0-9]+\.[0-9]+[0-9A-Za-z.+_-]*`)
+	versionRe    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{1,9}(?:\.[0-9]{1,9}[a-z]{0,2})?$`)
+)
+
+func validVersionToken(s string, start, end int) bool {
+	token := s[start:end]
+	if len(token) > 64 || !versionRe.MatchString(token) {
+		return false
+	}
+	if strings.HasSuffix(token, "rc") || strings.HasSuffix(token, "cr") {
+		return false
+	}
+	if start > 0 && (s[start-1] == 'v' || s[start-1] == 'V') {
+		start--
+	}
+	if start == 0 || !strings.ContainsRune(" \t\r\n-_/:(=[", rune(s[start-1])) {
+		return false
+	}
+	return end == len(s) || strings.ContainsRune(" \t\r\n),;]", rune(s[end]))
+}
 
 // VersionStrings returns, for each binary string, the candidate literals that
 // precede a version number: the text before the number as is and with trailing
 // separators (" -_/vV:") trimmed, each at least MinLen bytes. A server keeps
-// only the candidates whose Hash it indexes. Each Hash appears once, with the
-// first version found after it; up to three numbers per string are tried.
+// only the candidates whose Hash it indexes. Each hash appears once in input
+// order, or not at all if it has conflicting versions. Up to three candidates
+// per string are tried.
+// Only complete tokens qualify: two or three numeric parts, optionally
+// followed on the patch by one or two lowercase letters (not rc or cr).
 func VersionStrings(strs []string) []VersionString {
 	var out []VersionString
-	seen := map[uint64]bool{}
+	index := map[uint64]int{}
 	for _, s := range strs {
-		for _, loc := range versionRe.FindAllStringIndex(s, 3) {
-			if loc[0] == 0 || (loc[1] < len(s) && s[loc[1]] >= '0' && s[loc[1]] <= '9') {
+		for _, loc := range versionToken.FindAllStringIndex(s, 3) {
+			if !validVersionToken(s, loc[0], loc[1]) {
 				continue
 			}
-			prefix := s[:loc[0]]
+			prefix, version := s[:loc[0]], s[loc[0]:loc[1]]
 			for _, p := range []string{prefix, strings.TrimRight(prefix, " -_/vV:")} {
 				if len(p) < MinLen {
 					continue
 				}
 				k := Hash(p)
-				if seen[k] {
+				if i, ok := index[k]; ok {
+					if out[i].Version != version {
+						out[i].Version = "" // ambiguous even if one version repeats later
+					}
 					continue
 				}
-				seen[k] = true
-				out = append(out, VersionString{Hash: k, Version: s[loc[0]:loc[1]]})
+				index[k] = len(out)
+				out = append(out, VersionString{Hash: k, Version: version})
 			}
 		}
 	}
-	return out
+	unique := out[:0]
+	for _, v := range out {
+		if v.Version != "" {
+			unique = append(unique, v)
+		}
+	}
+	return unique
 }

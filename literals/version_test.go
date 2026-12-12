@@ -1,6 +1,9 @@
 package literals
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestVersionStrings(t *testing.T) {
 	got := VersionStrings([]string{
@@ -8,8 +11,8 @@ func TestVersionStrings(t *testing.T) {
 		"OpenSSL 3.0.13 30 Jan 2024",
 		"1.2.3 at start is skipped",
 		"short 1.2",
-		"Example Lib v2.4.1-beta",
-		"(GNU FriBidi) 1.0.17", // same literal again: first version wins
+		"Example Lib v2.4.1",
+		"(GNU FriBidi) 1.0.16",
 	})
 	idx := map[uint64]string{}
 	for _, v := range got {
@@ -32,5 +35,49 @@ func TestVersionStrings(t *testing.T) {
 	}
 	if len(got) != len(cases) {
 		t.Errorf("got %d candidates, want %d: %+v", len(got), len(cases), got)
+	}
+}
+
+func TestVersionStringsSuppressesConflictingPrefixes(t *testing.T) {
+	got := VersionStrings([]string{
+		"(GNU FriBidi) 1.0.16",
+		"OpenSSL 1.1.1w",
+		"(GNU FriBidi) 1.0.17",
+		"OpenSSL 1.1.1w",
+		"(GNU FriBidi) 1.0.16",
+		"libcurl/8.14.1",
+	})
+	if len(got) != 2 || got[0] != (VersionString{Hash("OpenSSL "), "1.1.1w"}) ||
+		got[1] != (VersionString{Hash("libcurl/"), "8.14.1"}) {
+		t.Errorf("got %+v, want OpenSSL then libcurl, without either FriBidi prefix", got)
+	}
+}
+
+func TestVersionStringsKeepsPatchLetters(t *testing.T) {
+	for _, v := range []string{"1.1.1w", "1.0.2zh", "3.5.10", "3.5"} {
+		got := VersionStrings([]string{"OpenSSL " + v + "  11 Sep 2023"})
+		if len(got) != 1 || got[0] != (VersionString{Hash: Hash("OpenSSL "), Version: v}) {
+			t.Errorf("%s: got %+v, want the complete token", v, got)
+		}
+	}
+}
+
+func TestVersionStringsRejectsPartialTokens(t *testing.T) {
+	for _, token := range []string{
+		"v2.4.1-beta", "1.2.3-rc.2.1", "1.2.3+build.4.5", "1.2.3-FIPS",
+		"1.2.3rc", "1.2.3cr", "1.2.3rc1", "1.2.3foo", "1.2.3_private",
+		"192.168.10.1", "2.16.840.1.101.3.4.4.3", "name1.2.3", "namev1.2.3",
+		"1.2.3:1234", "1.2.3/path", "1234567890.1", "1." + strings.Repeat("9", 10000) + ".2.3",
+	} {
+		if got := VersionStrings([]string{"Example Lib " + token}); len(got) != 0 {
+			t.Errorf("%.40s: unexpected version candidates %+v", token, got)
+		}
+	}
+}
+
+func TestVersionStringsSkipsInvalidBeforeDedup(t *testing.T) {
+	got := VersionStrings([]string{"OpenSSL 3.5.10-dev", "OpenSSL 3.5.9"})
+	if len(got) != 1 || got[0].Version != "3.5.9" {
+		t.Errorf("got %+v, want the first valid token", got)
 	}
 }
