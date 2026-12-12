@@ -104,8 +104,8 @@ func machoFunctionStarts(f *macho.File, r io.ReaderAt, textBase uint64) ([]uint6
 		if dataSize == 0 || dataSize > 64<<20 {
 			return nil, fmt.Errorf("codesig: invalid LC_FUNCTION_STARTS size %d", dataSize)
 		}
-		buf := make([]byte, dataSize)
-		if _, err := r.ReadAt(buf, int64(dataOff)); err != nil {
+		buf, err := io.ReadAll(io.NewSectionReader(r, int64(dataOff), int64(dataSize)))
+		if err != nil {
 			return nil, err
 		}
 		var out []uint64

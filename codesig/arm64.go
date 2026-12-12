@@ -116,6 +116,25 @@ func signARM64(code []byte, relocs []span) (Func, bool) {
 			n++
 			continue
 		}
+		// Fold ADRP xD, page + ADD xD, xD, #lo12 into "ldaddr xD;" so it matches
+		// linker relaxation to ADR xD, sym (+ NOP) by lld and ld64.
+		if in.Op == arm64asm.ADRP && p+8 <= len(code) {
+			if next, nerr := arm64asm.Decode(code[p+4 : p+8]); nerr == nil && isPairedADRPAdd(in, next) {
+				if rd, ok := arm64GPRegNum(in.Args[0]); ok {
+					pageBase[rd] = false
+					e := fmt.Sprintf("ldaddr X%d;", rd)
+					const s = "ldaddr;"
+					if KeepTokens {
+						toks = append(toks, e)
+					}
+					ex.Write([]byte(e))
+					sh.Write([]byte(s))
+					p += 4
+					n++
+					continue
+				}
+			}
+		}
 		masked := false
 		for _, r := range relocs {
 			if r.off < p+4 && r.off+r.n > p {
@@ -160,11 +179,33 @@ func arm64GPRegNum(a arm64asm.Arg) (int, bool) {
 	return 0, false
 }
 
+func isPairedADRPAdd(adrp, next arm64asm.Inst) bool {
+	if next.Op != arm64asm.ADD {
+		return false
+	}
+	rd, ok1 := arm64GPRegNum(adrp.Args[0])
+	nd, ok2 := arm64GPRegNum(next.Args[0])
+	ns, ok3 := arm64GPRegNum(next.Args[1])
+	if !ok1 || !ok2 || !ok3 || rd != nd || rd != ns {
+		return false
+	}
+	switch next.Args[2].(type) {
+	case arm64asm.Imm, arm64asm.ImmShift:
+		return true
+	}
+	return false
+}
+
 func tokenARM64(in arm64asm.Inst, masked bool, pageBase *[32]bool) (string, string) {
 	// Skip alignment padding and branch-protection landing pads (NOP, HINT/BTI/PAC).
 	switch in.Op {
 	case arm64asm.NOP, arm64asm.HINT:
 		return "", ""
+	case arm64asm.ADR:
+		if rd, ok := arm64GPRegNum(in.Args[0]); ok {
+			pageBase[rd] = false
+			return fmt.Sprintf("ldaddr X%d;", rd), "ldaddr;"
+		}
 	}
 
 	// Detect ADRP page-base usage in ADD/LDR/STR before updating pageBase for destination.

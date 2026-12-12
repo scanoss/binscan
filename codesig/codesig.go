@@ -173,6 +173,13 @@ func Archive(b []byte) ([]Func, error) {
 		}
 		body := b[p+60 : p+60+size]
 		member := strings.TrimRight(strings.TrimSpace(string(h[:16])), "/")
+		// BSD/macOS ar writes long names as "#1/<len>" followed by the name at the start of body.
+		if strings.HasPrefix(member, "#1/") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(member, "#1/")); err == nil && n > 0 && n <= len(body) {
+				member = strings.TrimRight(string(body[:n]), "\x00")
+				body = body[n:]
+			}
+		}
 		switch {
 		case bytes.HasPrefix(body, []byte("\x7fELF")):
 			if f, err := elf.NewFile(bytes.NewReader(body)); err == nil {

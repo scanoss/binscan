@@ -70,6 +70,19 @@ func TestARM64RelocInvariance(t *testing.T) {
 		t.Fatalf("ARM64 mismatch: obj=(%016x,%016x,%d) linked=(%016x,%016x,%d)",
 			fnObj.Exact, fnObj.Shape, fnObj.Insns, fnLinked.Exact, fnLinked.Shape, fnLinked.Insns)
 	}
+
+	// Verify lld/ld64 ADRP+ADD -> ADR+NOP linker relaxation produces identical hashes.
+	const adrX0 uint32 = 0x10000100 // adr x0, #0x20
+	relaxedInsns := append([]uint32{btiC, adrX0, nop, adrp2Lnk, cbz, ldrLinked, nop, blLinked}, body...)
+	relaxedInsns = append(relaxedInsns, ret, nop)
+	fnRelaxed, ok := signARM64(encodeARM64(relaxedInsns...), nil)
+	if !ok {
+		t.Fatal("signARM64 relaxed failed")
+	}
+	if fnObj.Exact != fnRelaxed.Exact || fnObj.Shape != fnRelaxed.Shape {
+		t.Fatalf("ARM64 relaxation mismatch: obj=(%016x,%016x) relaxed=(%016x,%016x)",
+			fnObj.Exact, fnObj.Shape, fnRelaxed.Exact, fnRelaxed.Shape)
+	}
 }
 
 func TestCraftedCOFFDoesNotPanic(t *testing.T) {
