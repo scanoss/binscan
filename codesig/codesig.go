@@ -15,6 +15,7 @@ package codesig
 import (
 	"bytes"
 	"debug/elf"
+	"debug/macho"
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
@@ -54,6 +55,9 @@ type span struct {
 // Exec signs the functions of an executable or shared object, with their
 // boundaries from .eh_frame, so it works on a stripped file.
 func Exec(f *elf.File) ([]Func, error) {
+	if f.Machine == elf.EM_AARCH64 {
+		return execARM64(f)
+	}
 	if f.Machine != elf.EM_X86_64 {
 		return nil, fmt.Errorf("codesig: %s not supported", f.Machine)
 	}
@@ -93,8 +97,14 @@ func Exec(f *elf.File) ([]Func, error) {
 // Object signs the defined functions of a relocatable object (a member of a
 // static library), masking every field a relocation fills.
 func Object(f *elf.File) ([]Func, error) {
-	if f.Machine != elf.EM_X86_64 || f.Type != elf.ET_REL {
-		return nil, fmt.Errorf("codesig: not an x86-64 relocatable object")
+	if f.Type != elf.ET_REL {
+		return nil, fmt.Errorf("codesig: not a relocatable object")
+	}
+	if f.Machine == elf.EM_AARCH64 {
+		return objectARM64(f)
+	}
+	if f.Machine != elf.EM_X86_64 {
+		return nil, fmt.Errorf("codesig: %s not supported", f.Machine)
 	}
 	syms, err := f.Symbols()
 	if err != nil {
@@ -163,9 +173,25 @@ func Archive(b []byte) ([]Func, error) {
 		}
 		body := b[p+60 : p+60+size]
 		member := strings.TrimRight(strings.TrimSpace(string(h[:16])), "/")
-		if bytes.HasPrefix(body, []byte("\x7fELF")) {
+		switch {
+		case bytes.HasPrefix(body, []byte("\x7fELF")):
 			if f, err := elf.NewFile(bytes.NewReader(body)); err == nil {
 				fs, _ := Object(f)
+				for i := range fs {
+					fs[i].Object = member
+				}
+				out = append(out, fs...)
+			}
+		case isCOFFAMD64(body):
+			if fs, err := signCOFFObject(body); err == nil {
+				for i := range fs {
+					fs[i].Object = member
+				}
+				out = append(out, fs...)
+			}
+		case isMachOMagic(body):
+			if f, err := macho.NewFile(bytes.NewReader(body)); err == nil {
+				fs, _ := signMachOObject(f)
 				for i := range fs {
 					fs[i].Object = member
 				}

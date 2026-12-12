@@ -1,0 +1,252 @@
+package codesig
+
+import (
+	"bytes"
+	"debug/pe"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"sort"
+)
+
+const (
+	peMachineAMD64   = 0x8664
+	peScnMemExecute  = 0x20000000
+	peDirException   = 3
+	peDirIAT         = 12
+	coffSymFuncType  = 0x20
+	coffClassExt     = 2
+	coffClassStatic  = 3
+	coffRelAMD64Addr = 1
+)
+
+// fingerprintPE signs the x86-64 functions of a Windows PE executable or DLL
+// using its .pdata exception directory (IMAGE_RUNTIME_FUNCTION_ENTRY records),
+// which survives stripping.
+func fingerprintPE(r io.ReaderAt) ([]Func, error) {
+	f, err := pe.NewFile(r)
+	if err != nil {
+		return nil, fmt.Errorf("codesig: %w", err)
+	}
+	defer f.Close()
+	if f.Machine != peMachineAMD64 {
+		return nil, fmt.Errorf("codesig: PE machine 0x%x not supported", f.Machine)
+	}
+	oh, ok := f.OptionalHeader.(*pe.OptionalHeader64)
+	if !ok {
+		return nil, fmt.Errorf("codesig: not a PE32+ (64-bit) file")
+	}
+	if int(oh.NumberOfRvaAndSizes) <= peDirException {
+		return nil, fmt.Errorf("codesig: PE has no exception directory")
+	}
+	excDir := oh.DataDirectory[peDirException]
+	if excDir.VirtualAddress == 0 || excDir.Size < 12 {
+		return nil, fmt.Errorf("codesig: PE has empty .pdata exception directory")
+	}
+	pdata, err := peReadRVA(f, excDir.VirtualAddress, excDir.Size)
+	if err != nil {
+		return nil, fmt.Errorf("codesig: read .pdata: %w", err)
+	}
+
+	// Collect IAT slot virtual addresses so indirect calls through the IAT
+	// (call [rip+disp] -> __imp_foo) normalize like ELF GOT calls.
+	iatSlots := peIATSlots(f, oh)
+
+	// Load executable sections once.
+	type execSec struct {
+		va   uint64
+		data []byte
+	}
+	var secs []execSec
+	for _, s := range f.Sections {
+		if s.Characteristics&peScnMemExecute == 0 {
+			continue
+		}
+		b, err := s.Data()
+		if err != nil {
+			continue
+		}
+		secs = append(secs, execSec{va: uint64(s.VirtualAddress), data: b})
+	}
+
+	seen := map[uint32]bool{}
+	var out []Func
+	for off := 0; off+12 <= len(pdata); off += 12 {
+		begin := binary.LittleEndian.Uint32(pdata[off:])
+		end := binary.LittleEndian.Uint32(pdata[off+4:])
+		if begin == 0 || end <= begin || seen[begin] {
+			continue
+		}
+		seen[begin] = true
+		b64, e64 := uint64(begin), uint64(end)
+		for _, sec := range secs {
+			if b64 < sec.va || e64 > sec.va+uint64(len(sec.data)) {
+				continue
+			}
+			code := sec.data[b64-sec.va : e64-sec.va]
+			if fn, ok := sign(code, nil, &linked{addr: b64, got: iatSlots}); ok {
+				fn.Addr = oh.ImageBase + b64
+				out = append(out, fn)
+			}
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Addr < out[j].Addr })
+	return out, nil
+}
+
+func peReadRVA(f *pe.File, rva, size uint32) ([]byte, error) {
+	for _, s := range f.Sections {
+		if rva >= s.VirtualAddress && rva < s.VirtualAddress+max(s.VirtualSize, s.Size) {
+			b, err := s.Data()
+			if err != nil {
+				return nil, err
+			}
+			off := int(rva - s.VirtualAddress)
+			if off >= len(b) {
+				return nil, fmt.Errorf("RVA 0x%x out of section %s", rva, s.Name)
+			}
+			end := off + int(size)
+			if end > len(b) {
+				end = len(b)
+			}
+			return b[off:end], nil
+		}
+	}
+	return nil, fmt.Errorf("RVA 0x%x not in any PE section", rva)
+}
+
+func peIATSlots(f *pe.File, oh *pe.OptionalHeader64) map[uint64]bool {
+	slots := map[uint64]bool{}
+	if int(oh.NumberOfRvaAndSizes) > peDirIAT {
+		iat := oh.DataDirectory[peDirIAT]
+		if iat.VirtualAddress != 0 && iat.Size >= 8 {
+			for rva := uint64(iat.VirtualAddress); rva+8 <= uint64(iat.VirtualAddress)+uint64(iat.Size); rva += 8 {
+				slots[rva] = true
+			}
+		}
+	}
+	// Also cover .idata when the optional header omits the IAT directory.
+	for _, s := range f.Sections {
+		if s.Name == ".idata" && s.Size >= 8 && s.Size <= 4<<20 {
+			for rva := uint64(s.VirtualAddress); rva+8 <= uint64(s.VirtualAddress)+uint64(s.Size); rva += 8 {
+				slots[rva] = true
+			}
+		}
+	}
+	return slots
+}
+
+// isCOFFAMD64 reports whether b begins with a Windows COFF x86-64 object header
+// (machine 0x8664, no optional header).
+func isCOFFAMD64(b []byte) bool {
+	return len(b) >= 20 && binary.LittleEndian.Uint16(b[:2]) == peMachineAMD64 && binary.LittleEndian.Uint16(b[16:18]) == 0
+}
+
+// signCOFFObject signs the functions of a COFF x86-64 relocatable object (.o/.obj).
+func signCOFFObject(b []byte) ([]Func, error) {
+	if !isCOFFAMD64(b) {
+		return nil, fmt.Errorf("codesig: not a COFF x86-64 object")
+	}
+	numSecs := int(binary.LittleEndian.Uint16(b[2:4]))
+	symOff := int(binary.LittleEndian.Uint32(b[8:12]))
+	numSyms := int(binary.LittleEndian.Uint32(b[12:16]))
+	secTableEnd := 20 + numSecs*40
+	if numSecs == 0 || secTableEnd > len(b) || symOff == 0 || numSyms == 0 || symOff+numSyms*18 > len(b) {
+		return nil, nil
+	}
+	strOff := symOff + numSyms*18
+
+	type coffSec struct {
+		data   []byte
+		relocs []span
+		exec   bool
+	}
+	secs := make([]coffSec, numSecs)
+	for i := 0; i < numSecs; i++ {
+		h := b[20+i*40 : 20+(i+1)*40]
+		rawSize := int(binary.LittleEndian.Uint32(h[16:20]))
+		rawPtr := int(binary.LittleEndian.Uint32(h[20:24]))
+		relPtr := int(binary.LittleEndian.Uint32(h[24:28]))
+		numRel := int(binary.LittleEndian.Uint16(h[32:34]))
+		chars := binary.LittleEndian.Uint32(h[36:40])
+		if chars&peScnMemExecute == 0 || rawSize == 0 || rawPtr+rawSize > len(b) {
+			continue
+		}
+		var rs []span
+		if relPtr > 0 && relPtr+numRel*10 <= len(b) {
+			for j := 0; j < numRel; j++ {
+				rh := b[relPtr+j*10 : relPtr+(j+1)*10]
+				vaddr := int(binary.LittleEndian.Uint32(rh[0:4]))
+				typ := binary.LittleEndian.Uint16(rh[8:10])
+				n := 4
+				if typ == coffRelAMD64Addr {
+					n = 8
+				}
+				rs = append(rs, span{off: vaddr, n: n})
+			}
+		}
+		secs[i] = coffSec{data: b[rawPtr : rawPtr+rawSize], relocs: rs, exec: true}
+	}
+
+	type coffFunc struct {
+		name string
+		sec  int
+		off  int
+	}
+	bySec := map[int][]coffFunc{}
+	for i := 0; i < numSyms; i++ {
+		e := b[symOff+i*18 : symOff+(i+1)*18]
+		aux := int(e[17])
+		secNum := int(int16(binary.LittleEndian.Uint16(e[12:14])))
+		typ := binary.LittleEndian.Uint16(e[14:16])
+		class := e[16]
+		val := int(binary.LittleEndian.Uint32(e[8:12]))
+		if secNum >= 1 && secNum <= numSecs && secs[secNum-1].exec &&
+			(class == coffClassExt || class == coffClassStatic) && typ == coffSymFuncType {
+			name := coffSymName(e[:8], b, strOff)
+			bySec[secNum-1] = append(bySec[secNum-1], coffFunc{name: name, sec: secNum - 1, off: val})
+		}
+		i += aux
+	}
+
+	var out []Func
+	for si, fns := range bySec {
+		sec := secs[si]
+		sort.Slice(fns, func(i, j int) bool { return fns[i].off < fns[j].off })
+		for i, fnSym := range fns {
+			end := len(sec.data)
+			if i+1 < len(fns) {
+				end = fns[i+1].off
+			}
+			if fnSym.off < 0 || end <= fnSym.off || end > len(sec.data) {
+				continue
+			}
+			var rs []span
+			for _, r := range sec.relocs {
+				if r.off >= fnSym.off && r.off < end {
+					rs = append(rs, span{off: r.off - fnSym.off, n: r.n})
+				}
+			}
+			if fn, ok := sign(sec.data[fnSym.off:end], rs, nil); ok {
+				fn.Name, fn.Addr = fnSym.name, uint64(fnSym.off)
+				out = append(out, fn)
+			}
+		}
+	}
+	return out, nil
+}
+
+func coffSymName(short []byte, b []byte, strOff int) string {
+	if binary.LittleEndian.Uint32(short[:4]) == 0 {
+		off := int(binary.LittleEndian.Uint32(short[4:8]))
+		if strOff+off < len(b) {
+			rest := b[strOff+off:]
+			if end := bytes.IndexByte(rest, 0); end >= 0 {
+				return string(rest[:end])
+			}
+		}
+		return ""
+	}
+	return string(bytes.TrimRight(short, "\x00"))
+}
