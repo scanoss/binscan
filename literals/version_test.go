@@ -38,6 +38,32 @@ func TestVersionStrings(t *testing.T) {
 	}
 }
 
+func TestVersionStringsLibssh2Banner(t *testing.T) {
+	const prefix = "SSH-2.0-libssh2_"
+	for _, v := range []string{"1.11.1", "1.11.0", "1.9.0"} {
+		got := VersionStrings([]string{prefix + v, prefix + v})
+		if len(got) != 1 || got[0] != (VersionString{Hash(prefix), v}) {
+			t.Errorf("%s: got %+v, want only the full banner prefix and release", v, got)
+		}
+	}
+	for _, s := range []string{
+		"other " + prefix + "1.11.1", "SSH-2.0-other_1.11.1",
+		prefix + "1.11", prefix + "1.11.1a", prefix + "1.11.1-rc.2.1",
+		prefix + "1.11.1+build", prefix + "1.11.1.", prefix + "1.11.1.0",
+		prefix + "1.11.1 custom", prefix + "v1.11.1", prefix + "1.11.1234567890",
+	} {
+		if got := VersionStrings([]string{s}); len(got) != 0 {
+			t.Errorf("%q: unexpected hints %+v", s, got)
+		}
+	}
+	a, b := prefix+"1.11.1", prefix+"1.11.0"
+	for _, banners := range [][]string{{a, b}, {b, a}, {a, b, a}} {
+		if got := VersionStrings(banners); len(got) != 0 {
+			t.Errorf("%q: conflicting releases produced %+v", banners, got)
+		}
+	}
+}
+
 func TestVersionStringsSuppressesConflictingPrefixes(t *testing.T) {
 	got := VersionStrings([]string{
 		"(GNU FriBidi) 1.0.16",

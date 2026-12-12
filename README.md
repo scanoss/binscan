@@ -58,6 +58,9 @@ letters such as `1.1.1w` and `1.0.2zh`. It skips longer dotted sequences such
 as IPv4 addresses and OIDs, and skips unsupported suffixes rather than
 reporting `2.4.1-beta` as `2.4.1`. Repeated hints for a prefix hash count
 once. If their versions disagree, the client omits the hint for that hash.
+For a complete banner such as `SSH-2.0-libssh2_1.11.1`, the hint pairs the
+hash of `SSH-2.0-libssh2_` with `1.11.1`, not the SSH protocol version.
+Only a standalone banner ending in three numeric fields qualifies.
 Stored `binsig-1` hashes do not change.
 
 ## Command line
