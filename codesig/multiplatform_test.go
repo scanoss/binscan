@@ -98,6 +98,19 @@ func TestCraftedCOFFDoesNotPanic(t *testing.T) {
 	}
 }
 
+func TestIsMachOLocalLabel(t *testing.T) {
+	for _, local := range []string{"", "LBB0_1", "Ltmp0", "ltmp0", "ltmp12", "l_.str"} {
+		if !isMachOLocalLabel(local) {
+			t.Errorf("isMachOLocalLabel(%q) = false, want true", local)
+		}
+	}
+	for _, fn := range []string{"_mix_block", "_lib_helper", "main", "log_err"} {
+		if isMachOLocalLabel(fn) {
+			t.Errorf("isMachOLocalLabel(%q) = true, want false", fn)
+		}
+	}
+}
+
 // TestFingerprintPEAndMachO verifies that Fingerprint signs functions from
 // real Go-compiled Windows PE (x86-64 .pdata) and macOS Mach-O (amd64 & arm64).
 func TestFingerprintPEAndMachO(t *testing.T) {

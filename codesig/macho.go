@@ -136,15 +136,28 @@ func machoFunctionStarts(f *macho.File, r io.ReaderAt, textBase uint64) ([]uint6
 	return nil, fmt.Errorf("codesig: no LC_FUNCTION_STARTS")
 }
 
+func machoTextSectionIndex(f *macho.File, textSec *macho.Section) uint8 {
+	for i, s := range f.Sections {
+		if s == textSec {
+			return uint8(i + 1)
+		}
+	}
+	return 0
+}
+
 func machoSymbolStarts(f *macho.File, textSec *macho.Section) []uint64 {
 	if f.Symtab == nil {
 		return nil
 	}
+	textSect := machoTextSectionIndex(f, textSec)
 	textEnd := textSec.Addr + textSec.Size
 	seen := map[uint64]bool{}
 	var starts []uint64
 	for _, sym := range f.Symtab.Syms {
-		if sym.Type&0x0e != 0x0e || sym.Value < textSec.Addr || sym.Value >= textEnd || seen[sym.Value] {
+		if sym.Type&0xe0 != 0 || sym.Type&0x0e != 0x0e || (textSect != 0 && sym.Sect != textSect) {
+			continue
+		}
+		if isMachOLocalLabel(sym.Name) || sym.Value < textSec.Addr || sym.Value >= textEnd || seen[sym.Value] {
 			continue
 		}
 		seen[sym.Value] = true
@@ -168,25 +181,29 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 	}
 	var relocs []span
 	for _, rel := range textSec.Relocs {
-		n := 4
-		if rel.Len == 3 { // 1<<3 == 8 bytes
-			n = 8
+		n := 1 << rel.Len
+		if n < 1 || n > 8 {
+			n = 4
 		}
-		relocs = append(relocs, span{off: int(rel.Addr), n: n})
+		got := f.Cpu == macho.CpuAmd64 && (rel.Type == 3 || rel.Type == 4) // X86_64_RELOC_GOT_LOAD / X86_64_RELOC_GOT
+		relocs = append(relocs, span{off: int(rel.Addr), n: n, got: got})
 	}
 	type symEntry struct {
 		name string
 		off  uint64
 	}
+	textSect := machoTextSectionIndex(f, textSec)
 	byOff := map[uint64]string{}
 	textEnd := textSec.Addr + uint64(len(textData))
 	for _, sym := range f.Symtab.Syms {
-		if sym.Type&0x0e != 0x0e || sym.Value < textSec.Addr || sym.Value >= textEnd {
+		if sym.Type&0xe0 != 0 || sym.Type&0x0e != 0x0e || (textSect != 0 && sym.Sect != textSect) {
+			continue
+		}
+		if isMachOLocalLabel(sym.Name) || sym.Value < textSec.Addr || sym.Value >= textEnd {
 			continue
 		}
 		off := sym.Value - textSec.Addr
-		prev, exists := byOff[off]
-		if !exists || (isMachOLocalLabel(prev) && !isMachOLocalLabel(sym.Name)) {
+		if _, exists := byOff[off]; !exists {
 			byOff[off] = sym.Name
 		}
 	}
@@ -223,5 +240,11 @@ func signMachOObject(f *macho.File) ([]Func, error) {
 }
 
 func isMachOLocalLabel(name string) bool {
-	return len(name) >= 4 && (name[:4] == "ltmp" || name[:4] == "Ltmp" || name[0] == 'L')
+	if name == "" {
+		return true
+	}
+	if name[0] == 'L' {
+		return true
+	}
+	return len(name) >= 2 && name[0] == 'l' && (name[1] == '_' || (len(name) >= 4 && name[:4] == "ltmp"))
 }
