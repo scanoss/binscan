@@ -117,19 +117,22 @@ func peReadRVA(f *pe.File, rva, size uint32) ([]byte, error) {
 }
 
 func peIATSlots(f *pe.File, oh *pe.OptionalHeader64) map[uint64]bool {
+	const maxIATBytes = 4 << 20
 	slots := map[uint64]bool{}
 	if int(oh.NumberOfRvaAndSizes) > peDirIAT {
 		iat := oh.DataDirectory[peDirIAT]
-		if iat.VirtualAddress != 0 && iat.Size >= 8 {
-			for rva := uint64(iat.VirtualAddress); rva+8 <= uint64(iat.VirtualAddress)+uint64(iat.Size); rva += 8 {
+		if iat.VirtualAddress != 0 && iat.Size >= 8 && iat.Size <= maxIATBytes {
+			end := uint64(iat.VirtualAddress) + uint64(iat.Size)
+			for rva := uint64(iat.VirtualAddress); rva+8 <= end; rva += 8 {
 				slots[rva] = true
 			}
 		}
 	}
 	// Also cover .idata when the optional header omits the IAT directory.
 	for _, s := range f.Sections {
-		if s.Name == ".idata" && s.Size >= 8 && s.Size <= 4<<20 {
-			for rva := uint64(s.VirtualAddress); rva+8 <= uint64(s.VirtualAddress)+uint64(s.Size); rva += 8 {
+		if s.Name == ".idata" && s.Size >= 8 && s.Size <= maxIATBytes {
+			end := uint64(s.VirtualAddress) + uint64(s.Size)
+			for rva := uint64(s.VirtualAddress); rva+8 <= end; rva += 8 {
 				slots[rva] = true
 			}
 		}
@@ -148,14 +151,28 @@ func signCOFFObject(b []byte) ([]Func, error) {
 	if !isCOFFAMD64(b) {
 		return nil, fmt.Errorf("codesig: not a COFF x86-64 object")
 	}
+	fileLen := uint64(len(b))
 	numSecs := int(binary.LittleEndian.Uint16(b[2:4]))
-	symOff := int(binary.LittleEndian.Uint32(b[8:12]))
-	numSyms := int(binary.LittleEndian.Uint32(b[12:16]))
-	secTableEnd := 20 + numSecs*40
-	if numSecs == 0 || secTableEnd > len(b) || symOff == 0 || numSyms == 0 || symOff+numSyms*18 > len(b) {
+	symOff := uint64(binary.LittleEndian.Uint32(b[8:12]))
+	numSyms := uint64(binary.LittleEndian.Uint32(b[12:16]))
+	secTableEnd := uint64(20) + uint64(numSecs)*40
+	if numSecs == 0 || secTableEnd > fileLen || symOff == 0 || numSyms == 0 || numSyms > (fileLen-symOff)/18 {
 		return nil, nil
 	}
 	strOff := symOff + numSyms*18
+
+	// Index symbol names by symbol-table index so relocations targeting __imp_*
+	// slots mark got=true, matching fingerprintPE's IAT indirect-call handling.
+	symNames := make([]string, int(numSyms))
+	for i := uint64(0); i < numSyms; i++ {
+		e := b[symOff+i*18 : symOff+(i+1)*18]
+		symNames[int(i)] = coffSymName(e[:8], b, strOff)
+		aux := uint64(e[17])
+		if aux > numSyms-1-i {
+			break
+		}
+		i += aux
+	}
 
 	type coffSec struct {
 		data   []byte
@@ -165,25 +182,30 @@ func signCOFFObject(b []byte) ([]Func, error) {
 	secs := make([]coffSec, numSecs)
 	for i := 0; i < numSecs; i++ {
 		h := b[20+i*40 : 20+(i+1)*40]
-		rawSize := int(binary.LittleEndian.Uint32(h[16:20]))
-		rawPtr := int(binary.LittleEndian.Uint32(h[20:24]))
-		relPtr := int(binary.LittleEndian.Uint32(h[24:28]))
-		numRel := int(binary.LittleEndian.Uint16(h[32:34]))
+		rawSize := uint64(binary.LittleEndian.Uint32(h[16:20]))
+		rawPtr := uint64(binary.LittleEndian.Uint32(h[20:24]))
+		relPtr := uint64(binary.LittleEndian.Uint32(h[24:28]))
+		numRel := uint64(binary.LittleEndian.Uint16(h[32:34]))
 		chars := binary.LittleEndian.Uint32(h[36:40])
-		if chars&peScnMemExecute == 0 || rawSize == 0 || rawPtr+rawSize > len(b) {
+		if chars&peScnMemExecute == 0 || rawSize == 0 || rawPtr > fileLen || rawSize > fileLen-rawPtr {
 			continue
 		}
 		var rs []span
-		if relPtr > 0 && relPtr+numRel*10 <= len(b) {
-			for j := 0; j < numRel; j++ {
+		if relPtr > 0 && relPtr <= fileLen && numRel <= (fileLen-relPtr)/10 {
+			for j := uint64(0); j < numRel; j++ {
 				rh := b[relPtr+j*10 : relPtr+(j+1)*10]
-				vaddr := int(binary.LittleEndian.Uint32(rh[0:4]))
+				vaddr := uint64(binary.LittleEndian.Uint32(rh[0:4]))
+				symIdx := uint64(binary.LittleEndian.Uint32(rh[4:8]))
 				typ := binary.LittleEndian.Uint16(rh[8:10])
+				if vaddr > rawSize {
+					continue
+				}
 				n := 4
 				if typ == coffRelAMD64Addr {
 					n = 8
 				}
-				rs = append(rs, span{off: vaddr, n: n})
+				got := symIdx < uint64(len(symNames)) && len(symNames[int(symIdx)]) > 6 && symNames[int(symIdx)][:6] == "__imp_"
+				rs = append(rs, span{off: int(vaddr), n: n, got: got})
 			}
 		}
 		secs[i] = coffSec{data: b[rawPtr : rawPtr+rawSize], relocs: rs, exec: true}
@@ -194,24 +216,31 @@ func signCOFFObject(b []byte) ([]Func, error) {
 		sec  int
 		off  int
 	}
-	bySec := map[int][]coffFunc{}
-	for i := 0; i < numSyms; i++ {
+	bySec := make([][]coffFunc, numSecs)
+	for i := uint64(0); i < numSyms; i++ {
 		e := b[symOff+i*18 : symOff+(i+1)*18]
-		aux := int(e[17])
+		aux := uint64(e[17])
 		secNum := int(int16(binary.LittleEndian.Uint16(e[12:14])))
 		typ := binary.LittleEndian.Uint16(e[14:16])
 		class := e[16]
-		val := int(binary.LittleEndian.Uint32(e[8:12]))
+		val := uint64(binary.LittleEndian.Uint32(e[8:12]))
 		if secNum >= 1 && secNum <= numSecs && secs[secNum-1].exec &&
-			(class == coffClassExt || class == coffClassStatic) && typ == coffSymFuncType {
-			name := coffSymName(e[:8], b, strOff)
-			bySec[secNum-1] = append(bySec[secNum-1], coffFunc{name: name, sec: secNum - 1, off: val})
+			(class == coffClassExt || class == coffClassStatic) && typ == coffSymFuncType &&
+			val < uint64(len(secs[secNum-1].data)) {
+			bySec[secNum-1] = append(bySec[secNum-1], coffFunc{name: symNames[int(i)], sec: secNum - 1, off: int(val)})
+		}
+		if aux > numSyms-1-i {
+			break
 		}
 		i += aux
 	}
 
 	var out []Func
-	for si, fns := range bySec {
+	for si := 0; si < numSecs; si++ {
+		fns := bySec[si]
+		if len(fns) == 0 {
+			continue
+		}
 		sec := secs[si]
 		sort.Slice(fns, func(i, j int) bool { return fns[i].off < fns[j].off })
 		for i, fnSym := range fns {
@@ -225,7 +254,7 @@ func signCOFFObject(b []byte) ([]Func, error) {
 			var rs []span
 			for _, r := range sec.relocs {
 				if r.off >= fnSym.off && r.off < end {
-					rs = append(rs, span{off: r.off - fnSym.off, n: r.n})
+					rs = append(rs, span{off: r.off - fnSym.off, n: r.n, got: r.got})
 				}
 			}
 			if fn, ok := sign(sec.data[fnSym.off:end], rs, nil); ok {
@@ -237,10 +266,10 @@ func signCOFFObject(b []byte) ([]Func, error) {
 	return out, nil
 }
 
-func coffSymName(short []byte, b []byte, strOff int) string {
+func coffSymName(short []byte, b []byte, strOff uint64) string {
 	if binary.LittleEndian.Uint32(short[:4]) == 0 {
-		off := int(binary.LittleEndian.Uint32(short[4:8]))
-		if strOff+off < len(b) {
+		off := uint64(binary.LittleEndian.Uint32(short[4:8]))
+		if strOff <= uint64(len(b)) && off < uint64(len(b))-strOff {
 			rest := b[strOff+off:]
 			if end := bytes.IndexByte(rest, 0); end >= 0 {
 				return string(rest[:end])

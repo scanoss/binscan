@@ -79,7 +79,7 @@ func objectARM64(f *elf.File) ([]Func, error) {
 			b, _ = f.Sections[si].Data()
 			data[si] = b
 		}
-		if sym.Value+sym.Size > uint64(len(b)) {
+		if sym.Value > uint64(len(b)) || sym.Size > uint64(len(b))-sym.Value {
 			continue
 		}
 		var rs []span
