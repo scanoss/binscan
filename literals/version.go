@@ -21,8 +21,7 @@ var (
 	versionRe    = regexp.MustCompile(`^[0-9]{1,9}\.[0-9]{1,9}(?:\.[0-9]{1,9}[a-z]{0,2})?$`)
 )
 
-func validVersionToken(s string, start, end int) bool {
-	token := s[start:end]
+func validVersionToken(s, token string, start, end int) bool {
 	if len(token) > 64 || !versionRe.MatchString(token) {
 		return false
 	}
@@ -32,10 +31,10 @@ func validVersionToken(s string, start, end int) bool {
 	if start > 0 && (s[start-1] == 'v' || s[start-1] == 'V') {
 		start--
 	}
-	if start == 0 || !strings.ContainsRune(" \t\r\n-_/:(=[", rune(s[start-1])) {
+	if start == 0 || !strings.ContainsRune(" \t\r\n-_/:(=[,\"'", rune(s[start-1])) {
 		return false
 	}
-	return end == len(s) || strings.ContainsRune(" \t\r\n),;]", rune(s[end]))
+	return end == len(s) || strings.ContainsRune(" \t\r\n),;]\"'", rune(s[end]))
 }
 
 // VersionStrings returns, for each binary string, the candidate literals that
@@ -51,10 +50,11 @@ func VersionStrings(strs []string) []VersionString {
 	index := map[uint64]int{}
 	for _, s := range strs {
 		for _, loc := range versionToken.FindAllStringIndex(s, 3) {
-			if !validVersionToken(s, loc[0], loc[1]) {
+			version := strings.TrimSuffix(s[loc[0]:loc[1]], ".")
+			if !validVersionToken(s, version, loc[0], loc[1]) {
 				continue
 			}
-			prefix, version := s[:loc[0]], s[loc[0]:loc[1]]
+			prefix := s[:loc[0]]
 			for _, p := range []string{prefix, strings.TrimRight(prefix, " -_/vV:")} {
 				if len(p) < MinLen {
 					continue

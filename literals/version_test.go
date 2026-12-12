@@ -81,3 +81,17 @@ func TestVersionStringsSkipsInvalidBeforeDedup(t *testing.T) {
 		t.Errorf("got %+v, want the first valid token", got)
 	}
 }
+
+func TestVersionStringsPunctuation(t *testing.T) {
+	for _, s := range []string{"Example Lib 1.2.3.", "Example Lib 1.2.3. See docs", "Example Lib \"1.2.3\"", "Example Lib '1.2.3'", "Example Lib,1.2.3"} {
+		got := VersionStrings([]string{s})
+		if len(got) == 0 || got[0].Version != "1.2.3" {
+			t.Errorf("%q: got %+v, want 1.2.3", s, got)
+		}
+	}
+	for _, s := range []string{"Example Lib 1.2.3..", "Example Lib 1.2.3.4.", "Example Lib 1.2.3./private"} {
+		if got := VersionStrings([]string{s}); len(got) != 0 {
+			t.Errorf("%q: got %+v, want no hints", s, got)
+		}
+	}
+}
