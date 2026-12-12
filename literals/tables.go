@@ -1,6 +1,7 @@
 package literals
 
 import (
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
 	"regexp"
@@ -37,7 +38,21 @@ var widths = map[string]int{
 }
 
 // TableHash is the key of one table window (a domain apart from string hashes).
-func TableHash(w []byte) uint64 { return Hash("\x00tbl" + string(w)) }
+func TableHash(w []byte) uint64 {
+	if len(w) == tableWindow {
+		var buf [4 + tableWindow]byte
+		buf[0], buf[1], buf[2], buf[3] = 0, 't', 'b', 'l'
+		copy(buf[4:], w)
+		sum := sha256.Sum256(buf[:])
+		return binary.BigEndian.Uint64(sum[:8])
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("\x00tbl"))
+	_, _ = h.Write(w)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return binary.BigEndian.Uint64(sum[:8])
+}
 
 // Tables returns the possible little-endian encodings of every integer array
 // initializer in a C/C++ source (more than one when the element type is a
