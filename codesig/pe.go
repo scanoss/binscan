@@ -12,6 +12,7 @@ import (
 const (
 	peMachineAMD64   = 0x8664
 	peScnMemExecute  = 0x20000000
+	peDirExport      = 0
 	peDirException   = 3
 	peDirIAT         = 12
 	coffSymFuncType  = 0x20
@@ -20,9 +21,11 @@ const (
 	coffRelAMD64Addr = 1
 )
 
-// fingerprintPE signs the x86-64 functions of a Windows PE executable or DLL
-// using its .pdata exception directory (IMAGE_RUNTIME_FUNCTION_ENTRY records),
-// which survives stripping.
+// fingerprintPE signs the x86-64 functions of a Windows PE executable or DLL.
+// It uses the .pdata exception directory (IMAGE_RUNTIME_FUNCTION_ENTRY records)
+// first, and recovers functions in executable gaps omitted from .pdata (e.g.
+// binaries built with -fno-asynchronous-unwind-tables) from PE exports and
+// 16-byte-aligned INT3 (0xCC) inter-function padding boundaries.
 func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 	f, err := pe.NewFile(r)
 	if err != nil {
@@ -36,26 +39,29 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 	if !ok {
 		return nil, fmt.Errorf("codesig: not a PE32+ (64-bit) file")
 	}
-	if int(oh.NumberOfRvaAndSizes) <= peDirException {
-		return nil, fmt.Errorf("codesig: PE has no exception directory")
-	}
-	excDir := oh.DataDirectory[peDirException]
-	if excDir.VirtualAddress == 0 || excDir.Size < 12 {
-		return nil, fmt.Errorf("codesig: PE has empty .pdata exception directory")
-	}
-	pdata, err := peReadRVA(f, excDir.VirtualAddress, excDir.Size)
-	if err != nil {
-		return nil, fmt.Errorf("codesig: read .pdata: %w", err)
+
+	var pdata []byte
+	if int(oh.NumberOfRvaAndSizes) > peDirException {
+		excDir := oh.DataDirectory[peDirException]
+		if excDir.VirtualAddress != 0 && excDir.Size >= 12 {
+			if b, err := peReadRVA(f, excDir.VirtualAddress, excDir.Size); err == nil {
+				pdata = b
+			}
+		}
 	}
 
 	// Collect IAT slot virtual addresses so indirect calls through the IAT
 	// (call [rip+disp] -> __imp_foo) normalize like ELF GOT calls.
 	iatSlots := peIATSlots(f, oh)
+	exports := peExportRVAs(f, oh)
 
 	// Load executable sections once.
+	type rvaSpan struct{ lo, hi uint64 }
 	type execSec struct {
-		va   uint64
-		data []byte
+		va      uint64
+		vsize   uint64
+		data    []byte
+		covered []rvaSpan
 	}
 	var secs []execSec
 	for _, s := range f.Sections {
@@ -63,26 +69,38 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 			continue
 		}
 		b, err := s.Data()
-		if err != nil {
+		if err != nil || len(b) == 0 {
 			continue
 		}
-		secs = append(secs, execSec{va: uint64(s.VirtualAddress), data: b})
+		vsz := uint64(len(b))
+		if s.VirtualSize > 0 && uint64(s.VirtualSize) < vsz {
+			vsz = uint64(s.VirtualSize)
+		}
+		secs = append(secs, execSec{va: uint64(s.VirtualAddress), vsize: vsz, data: b})
+	}
+	if len(secs) == 0 {
+		return nil, fmt.Errorf("codesig: PE has no executable sections")
 	}
 
-	seen := map[uint32]bool{}
+	seen := map[uint64]bool{}
 	var out []Func
 	for off := 0; off+12 <= len(pdata); off += 12 {
 		begin := binary.LittleEndian.Uint32(pdata[off:])
 		end := binary.LittleEndian.Uint32(pdata[off+4:])
-		if begin == 0 || end <= begin || seen[begin] {
+		if begin == 0 || end <= begin {
 			continue
 		}
-		seen[begin] = true
 		b64, e64 := uint64(begin), uint64(end)
-		for _, sec := range secs {
+		if seen[b64] {
+			continue
+		}
+		seen[b64] = true
+		for i := range secs {
+			sec := &secs[i]
 			if b64 < sec.va || e64 > sec.va+uint64(len(sec.data)) {
 				continue
 			}
+			sec.covered = append(sec.covered, rvaSpan{b64 - sec.va, e64 - sec.va})
 			code := sec.data[b64-sec.va : e64-sec.va]
 			if fn, ok := sign(code, nil, &linked{addr: b64, got: iatSlots}); ok {
 				fn.Addr = oh.ImageBase + b64
@@ -91,8 +109,143 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 			break
 		}
 	}
+
+	// Recover functions in executable gaps not covered by .pdata using Export
+	// Directory RVAs and 16-byte-aligned INT3 (0xCC) inter-function boundaries.
+	for i := range secs {
+		sec := &secs[i]
+		limit := int(sec.vsize)
+		if limit < 32 {
+			continue
+		}
+		sort.Slice(sec.covered, func(a, b int) bool { return sec.covered[a].lo < sec.covered[b].lo })
+		var merged []rvaSpan
+		for _, sp := range sec.covered {
+			if len(merged) > 0 && sp.lo <= merged[len(merged)-1].hi {
+				if sp.hi > merged[len(merged)-1].hi {
+					merged[len(merged)-1].hi = sp.hi
+				}
+			} else {
+				merged = append(merged, sp)
+			}
+		}
+		var gaps []rvaSpan
+		pos := uint64(0)
+		for _, sp := range merged {
+			if sp.lo > pos {
+				gaps = append(gaps, rvaSpan{pos, sp.lo})
+			}
+			if sp.hi > pos {
+				pos = sp.hi
+			}
+		}
+		if pos < uint64(limit) {
+			gaps = append(gaps, rvaSpan{pos, uint64(limit)})
+		}
+		for _, g := range gaps {
+			if g.hi > uint64(limit) {
+				g.hi = uint64(limit)
+			}
+			if g.hi <= g.lo || g.hi-g.lo < 32 {
+				continue
+			}
+			glo, ghi := int(g.lo), int(g.hi)
+			startSet := map[int]bool{}
+			foundBoundary := false
+			for rva := range exports {
+				if rva >= sec.va+g.lo && rva < sec.va+g.hi {
+					startSet[int(rva-sec.va)] = true
+					foundBoundary = true
+				}
+			}
+			first16 := ((glo + 15) / 16) * 16
+			if first16 == 0 {
+				first16 = 16
+			}
+			for off := first16; off < ghi; off += 16 {
+				if sec.data[off-1] == 0xcc && sec.data[off] != 0xcc {
+					startSet[off] = true
+					foundBoundary = true
+				}
+			}
+			if !foundBoundary {
+				continue
+			}
+			// Include the start of the gap (after any leading INT3 padding) so the
+			// first function in an uncovered region is not dropped.
+			lead := glo
+			for lead < ghi && sec.data[lead] == 0xcc {
+				lead++
+			}
+			if lead < ghi {
+				startSet[lead] = true
+			}
+			starts := make([]int, 0, len(startSet))
+			for s := range startSet {
+				starts = append(starts, s)
+			}
+			sort.Ints(starts)
+			for k, s := range starts {
+				end := ghi
+				if k+1 < len(starts) {
+					end = starts[k+1]
+				}
+				for end > s && sec.data[end-1] == 0xcc {
+					end--
+				}
+				rva := sec.va + uint64(s)
+				if end <= s || seen[rva] {
+					continue
+				}
+				seen[rva] = true
+				if fn, ok := sign(sec.data[s:end], nil, &linked{addr: rva, got: iatSlots}); ok {
+					fn.Addr = oh.ImageBase + rva
+					out = append(out, fn)
+				}
+			}
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool { return out[i].Addr < out[j].Addr })
 	return out, nil
+}
+
+// peExportRVAs returns exported function RVAs from the PE Export Directory
+// (DataDirectory[0]), ignoring forwarded exports that point inside the export
+// directory itself.
+func peExportRVAs(f *pe.File, oh *pe.OptionalHeader64) map[uint64]bool {
+	const maxExports = 1 << 20
+	if int(oh.NumberOfRvaAndSizes) <= peDirExport {
+		return nil
+	}
+	dir := oh.DataDirectory[peDirExport]
+	if dir.VirtualAddress == 0 || dir.Size < 40 {
+		return nil
+	}
+	hdr, err := peReadRVA(f, dir.VirtualAddress, 40)
+	if err != nil || len(hdr) < 40 {
+		return nil
+	}
+	numFuncs := uint64(binary.LittleEndian.Uint32(hdr[20:24]))
+	addrFuncs := binary.LittleEndian.Uint32(hdr[28:32])
+	if numFuncs == 0 || numFuncs > maxExports || addrFuncs == 0 {
+		return nil
+	}
+	tbl, err := peReadRVA(f, addrFuncs, uint32(numFuncs*4))
+	if err != nil || len(tbl) < 4 {
+		return nil
+	}
+	dirLo := uint64(dir.VirtualAddress)
+	dirHi := dirLo + uint64(dir.Size)
+	out := make(map[uint64]bool, len(tbl)/4)
+	for i := 0; i+4 <= len(tbl); i += 4 {
+		rva := uint64(binary.LittleEndian.Uint32(tbl[i : i+4]))
+		if rva == 0 || (rva >= dirLo && rva < dirHi) {
+			continue // empty slot or forwarded export string
+		}
+		out[rva] = true
+	}
+	return out
 }
 
 func peReadRVA(f *pe.File, rva, size uint32) ([]byte, error) {
