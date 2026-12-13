@@ -126,6 +126,78 @@ func TestTrimMachOZeroPad(t *testing.T) {
 	}
 }
 
+// TestPEFingerprintSparsePdata verifies that a PE32+ executable whose .pdata
+// exception directory is empty (e.g. built with -fno-asynchronous-unwind-tables)
+// still recovers 16-byte-aligned functions separated by INT3 (0xCC) padding.
+func TestPEFingerprintSparsePdata(t *testing.T) {
+	fnA := []byte{
+		0x55, 0x48, 0x89, 0xe5,
+		0x48, 0x31, 0xf7, 0x48, 0x01, 0xf7, 0x48, 0xc1, 0xef, 0x03,
+		0x48, 0x31, 0xf7, 0x48, 0x01, 0xf7, 0x48, 0xc1, 0xe7, 0x05,
+		0x48, 0x31, 0xf7, 0x48, 0x01, 0xf7, 0x48, 0xc1, 0xef, 0x07,
+		0x48, 0x31, 0xf7, 0x48, 0x01, 0xf7, 0x48, 0x89, 0xf8,
+		0x5d, 0xc3,
+	}
+	fnB := append([]byte{}, fnA...)
+	fnB[len(fnB)-4] = 0xc7 // slightly different last register move
+
+	// Pad fnA with 0xCC to a 16-byte boundary, then place fnB, then trailing 0xCC.
+	text := make([]byte, 0, 128)
+	text = append(text, fnA...)
+	for len(text)%16 != 0 {
+		text = append(text, 0xcc)
+	}
+	fnBOff := len(text)
+	text = append(text, fnB...)
+	text = append(text, 0xcc, 0xcc, 0xcc, 0xcc)
+
+	// Build a minimal valid PE32+ image with 1 executable .text section and empty .pdata.
+	const (
+		peOff      = 0x80
+		optSize    = 240 // PE32+ OptionalHeader64 with 16 data directories
+		secHdrOff  = peOff + 4 + 20 + optSize
+		textFileOf = 0x200
+		textRVA    = 0x1000
+	)
+	rawSize := ((len(text) + 0x1ff) / 0x200) * 0x200
+	img := make([]byte, textFileOf+rawSize)
+	le := binary.LittleEndian
+	copy(img[0:2], "MZ")
+	le.PutUint32(img[0x3c:0x40], peOff)
+	copy(img[peOff:peOff+4], "PE\x00\x00")
+	// COFF FileHeader
+	fh := peOff + 4
+	le.PutUint16(img[fh+0:], peMachineAMD64)
+	le.PutUint16(img[fh+2:], 1)        // NumberOfSections
+	le.PutUint16(img[fh+16:], optSize) // SizeOfOptionalHeader
+	le.PutUint16(img[fh+18:], 0x22)    // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+	// OptionalHeader64
+	oh := fh + 20
+	le.PutUint16(img[oh+0:], 0x20b) // PE32+
+	le.PutUint64(img[oh+24:], 0x140000000)
+	le.PutUint32(img[oh+32:], 0x1000)
+	le.PutUint32(img[oh+36:], 0x200)
+	le.PutUint32(img[oh+108:], 16) // NumberOfRvaAndSizes
+	// SectionHeader (.text)
+	copy(img[secHdrOff:], ".text")
+	le.PutUint32(img[secHdrOff+8:], uint32(len(text))) // VirtualSize
+	le.PutUint32(img[secHdrOff+12:], textRVA)          // VirtualAddress
+	le.PutUint32(img[secHdrOff+16:], uint32(rawSize))  // SizeOfRawData
+	le.PutUint32(img[secHdrOff+20:], textFileOf)       // PointerToRawData
+	le.PutUint32(img[secHdrOff+36:], peScnMemExecute|0x40000020)
+	copy(img[textFileOf:], text)
+
+	fns, err := Fingerprint(bytes.NewReader(img))
+	if err != nil {
+		t.Fatalf("Fingerprint sparse-pdata PE: %v", err)
+	}
+	wantA, _ := sign(fnA, nil, &linked{addr: textRVA})
+	wantB, _ := sign(fnB, nil, &linked{addr: textRVA + uint64(fnBOff)})
+	if len(fns) != 2 || fns[0].Exact != wantA.Exact || fns[1].Exact != wantB.Exact {
+		t.Fatalf("got %d fns (%+v), want 2 matching (%016x, %016x)", len(fns), fns, wantA.Exact, wantB.Exact)
+	}
+}
+
 // TestFingerprintPEAndMachO verifies that Fingerprint signs functions from
 // real Go-compiled Windows PE (x86-64 .pdata) and macOS Mach-O (amd64 & arm64).
 func TestFingerprintPEAndMachO(t *testing.T) {
