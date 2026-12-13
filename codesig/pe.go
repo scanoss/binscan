@@ -110,8 +110,10 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 		}
 	}
 
-	// Recover functions in executable gaps not covered by .pdata using Export
-	// Directory RVAs and 16-byte-aligned INT3 (0xCC) inter-function boundaries.
+	// Recover functions in executable sections whose .pdata coverage is sparse
+	// (<50% of VirtualSize, e.g. -fno-asynchronous-unwind-tables). Sections with
+	// normal full .pdata are left untouched so their Fingerprint output does not
+	// change.
 	for i := range secs {
 		sec := &secs[i]
 		limit := int(sec.vsize)
@@ -120,6 +122,7 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 		}
 		sort.Slice(sec.covered, func(a, b int) bool { return sec.covered[a].lo < sec.covered[b].lo })
 		var merged []rvaSpan
+		var coveredBytes uint64
 		for _, sp := range sec.covered {
 			if len(merged) > 0 && sp.lo <= merged[len(merged)-1].hi {
 				if sp.hi > merged[len(merged)-1].hi {
@@ -128,6 +131,18 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 			} else {
 				merged = append(merged, sp)
 			}
+		}
+		for _, sp := range merged {
+			hi := sp.hi
+			if hi > sec.vsize {
+				hi = sec.vsize
+			}
+			if hi > sp.lo {
+				coveredBytes += hi - sp.lo
+			}
+		}
+		if coveredBytes*2 >= sec.vsize {
+			continue
 		}
 		var gaps []rvaSpan
 		pos := uint64(0)
@@ -152,11 +167,12 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 			glo, ghi := int(g.lo), int(g.hi)
 			startSet := map[int]bool{}
 			foundBoundary := false
-			for rva := range exports {
-				if rva >= sec.va+g.lo && rva < sec.va+g.hi {
-					startSet[int(rva-sec.va)] = true
-					foundBoundary = true
-				}
+			// Binary search sorted export RVAs inside [sec.va+g.lo, sec.va+g.hi) in O(log E + k).
+			rvaLo, rvaHi := sec.va+g.lo, sec.va+g.hi
+			ei := sort.Search(len(exports), func(j int) bool { return exports[j] >= rvaLo })
+			for ; ei < len(exports) && exports[ei] < rvaHi; ei++ {
+				startSet[int(exports[ei]-sec.va)] = true
+				foundBoundary = true
 			}
 			first16 := ((glo + 15) / 16) * 16
 			if first16 == 0 {
@@ -210,10 +226,10 @@ func fingerprintPE(r io.ReaderAt) ([]Func, error) {
 	return out, nil
 }
 
-// peExportRVAs returns exported function RVAs from the PE Export Directory
-// (DataDirectory[0]), ignoring forwarded exports that point inside the export
-// directory itself.
-func peExportRVAs(f *pe.File, oh *pe.OptionalHeader64) map[uint64]bool {
+// peExportRVAs returns sorted, unique exported function RVAs from the PE
+// Export Directory (DataDirectory[0]), ignoring forwarded exports that point
+// inside the export directory itself.
+func peExportRVAs(f *pe.File, oh *pe.OptionalHeader64) []uint64 {
 	const maxExports = 1 << 20
 	if int(oh.NumberOfRvaAndSizes) <= peDirExport {
 		return nil
@@ -237,15 +253,23 @@ func peExportRVAs(f *pe.File, oh *pe.OptionalHeader64) map[uint64]bool {
 	}
 	dirLo := uint64(dir.VirtualAddress)
 	dirHi := dirLo + uint64(dir.Size)
-	out := make(map[uint64]bool, len(tbl)/4)
+	out := make([]uint64, 0, len(tbl)/4)
 	for i := 0; i+4 <= len(tbl); i += 4 {
 		rva := uint64(binary.LittleEndian.Uint32(tbl[i : i+4]))
 		if rva == 0 || (rva >= dirLo && rva < dirHi) {
 			continue // empty slot or forwarded export string
 		}
-		out[rva] = true
+		out = append(out, rva)
 	}
-	return out
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	n := 0
+	for _, v := range out {
+		if n == 0 || out[n-1] != v {
+			out[n] = v
+			n++
+		}
+	}
+	return out[:n]
 }
 
 func peReadRVA(f *pe.File, rva, size uint32) ([]byte, error) {
